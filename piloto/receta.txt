@@ -1,0 +1,9 @@
+pieza ojos aviador piloto/mirada.glb
+pieza cabello corto piloto/cabello.glb
+pieza ropa_superior chaleco piloto/chaleco.glb
+pieza ropa_inferior cargo piloto/pantalon.obj
+pieza calzado botas piloto/botas.glb
+pieza accesorio viento piloto/panuelo.obj
+expresion serio piloto/determinacion.obj
+ingerir muestras
+ensamblar cuerpo:hombros_anchos@0.25 | expresion:serio@0.7 | ojos:aviador | cabello:corto | ropa_superior:chaleco | ropa_inferior:cargo | calzado:botas | accesorio:viento

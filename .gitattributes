@@ -1,0 +1,14 @@
+* text=auto
+.env.example text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf
+*.ps1 text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.glb binary
+# Las firmas de las piezas dependen de sus bytes originales.
+*.obj -text diff whitespace=cr-at-eol
