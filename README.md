@@ -1,17 +1,32 @@
 # Doto
 
-Doto es una biblioteca y una CLI en Rust para analizar mallas OBJ, combinar deformaciones en memoria y ensamblar personajes 3D con Blender en segundo plano. La versión 0.7.0 incluye cuatro estilos de cabello, ajuste de prendas por esqueleto, auditoría de geometría y revisión visual opcional.
+**Doto es un cerebro modular que aprende, razona y crea en tu propio equipo.** Lo estamos construyendo para que pueda aprender en cualquier campo. La idea es que, cuando le enseñes a hacer algo, pueda repetirlo por su cuenta, comprobar el resultado y mejorar con tus correcciones.
 
-## Primer uso en Windows
+**La creación de personajes 3D es su primer campo de aprendizaje.** Imagina que le enseñas dos versiones del mismo personaje, una con hombros más anchos y otra con piernas más largas. Doto mide qué cambió en cada una, recuerda ambos cambios por separado y puede combinarlos para crear un tercer personaje. Cuando eliges qué resultados conservar, esas decisiones influyen en las combinaciones que probará después.
 
-Instala Rust estable y PowerShell 7. Desde la raíz del repositorio puedes compilar y analizar el maniquí incluido sin Blender ni claves de API.
+## Cómo funciona el cerebro
+
+- **Ojos.** Observa la geometría, mide las proporciones y detecta diferencias entre los ejemplos que le das.
+- **Memoria.** Conserva lo aprendido entre sesiones y registra qué habilidades funcionan bien juntas.
+- **Razonamiento.** Ante una tarea, busca primero una habilidad que ya conoce y comprueba si sigue funcionando. Si necesita ayuda, puede consultar a un tutor.
+- **Manos.** Combina lo aprendido en memoria y controla Blender para crear personajes, vestirlos, peinarlos y verlos desde distintos ángulos.
+- **Aprendizaje.** Prueba variaciones, evalúa los resultados y aprende de tus elecciones. Antes de recordar una solución propuesta por un tutor, exige que pase las comprobaciones técnicas y, cuando está habilitada, la revisión visual.
+
+El núcleo de Doto está escrito en Rust y funciona sin un modelo de IA integrado. Los modelos de IA pueden participar como **maestros opcionales**. Una vez que Doto ha aprendido una solución, puede volver a comprobarla y usarla sin consultar al maestro.
+
+## Primera lección en Windows
+
+En la versión 0.7.0 puedes enseñarle seis cambios de proporciones y comprobar qué recuerda al volver a abrirlo. Solo necesitas Rust estable y PowerShell 7. Ejecuta estos comandos desde la raíz de una copia nueva del repositorio, sin Blender ni claves de API.
 
 ```powershell
 cargo build --locked
-@('analizar base.obj', 'estado', 'salir') | .\target\debug\doto.exe base.obj
+@('analizar base.obj', 'ingerir muestras', 'salir') | .\target\debug\doto.exe base.obj
+@('estado', 'salir') | .\target\debug\doto.exe base.obj
 ```
 
-Para abrir la consola interactiva ejecuta `.\target\debug\doto.exe base.obj`. La memoria DOTO4, las piezas, los deltas y los resultados se guardan en el directorio de trabajo. Inicia Doto en una carpeta distinta para mantener otra sesión.
+La primera ejecución compara las [seis muestras](muestras/) con el cuerpo base, guarda las diferencias y termina. Verás `Recuerdos nuevos: 6`. La segunda abre Doto de nuevo y muestra esos seis recuerdos con sus etiquetas, sin volver a leer los ejemplos.
+
+Para abrir la consola interactiva ejecuta `.\target\debug\doto.exe base.obj`. Doto guarda su memoria (`doto.mem`, formato DOTO4), las piezas, los cambios de geometría y los resultados en el directorio de trabajo. Inicia Doto en otra carpeta para mantener una sesión independiente.
 
 ## Ensamblar el piloto incluido
 
