@@ -1,5 +1,19 @@
-#![forbid(unsafe_code)]
+// Arquitectura modular de Doto Core v3.5 (0% LLM: Sentidos GPU + Mente Causal + Drive Multi-Nodo)
+pub mod core;
+pub mod v_art;
+pub mod v_pro;
 
+// Subsistemas activos
+pub mod cli;
+pub mod discovery;
+pub mod eyes;
+pub mod hands;
+pub mod knowledge;
+pub mod learning;
+
+// Capa legada de LLMs (pre-v3.5: llama-server / Qwen / Gemini / OpenAI desacoplados del flujo Core)
+pub mod legacy;
+pub mod brain;
 pub mod cerebro;
 pub mod hdc;
 pub mod juez;

@@ -3,6 +3,14 @@
 .env.*
 !.env.example
 target/
+runtime/
+logs/
+/knowledge/
+/output/
+/study_inbox/*
+!/study_inbox/README.txt
+/assets/base_meshes/*
+!/assets/base_meshes/README.txt
 prueba-real/
 referencia_prueba.*
 __pycache__/

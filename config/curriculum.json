@@ -1,0 +1,180 @@
+{
+  "version": "2.0",
+  "description": "Curriculo base progresivo v2 de Doto para dominar Blender 5.3 mediante GUI y vision (cero Python), con URLs verificadas 200 OK.",
+  "topics": [
+    {
+      "id": "vertices",
+      "name": "Vertices y Topologia Base",
+      "description": "Dominio de seleccion de vertices/aristas/caras, extrusion, bevel, inset, merge, edicion proporcional, edge loops y poles en Edit Mode.",
+      "seed_subtopics": [
+        "seleccion de vertices aristas y caras",
+        "extrusion y bevel manual en Edit Mode",
+        "merge by distance y soldadura de vertices",
+        "edicion proporcional con tecla O y radio de influencia",
+        "edge loops con Ctrl+R y redireccion de flujo",
+        "poles de 3 y 5 aristas y quads limpios"
+      ],
+      "seed_urls": [
+        "https://docs.blender.org/manual/en/latest/modeling/meshes/editing/mesh/extrude.html",
+        "https://docs.blender.org/manual/en/latest/modeling/meshes/tools/loop.html",
+        "https://docs.blender.org/manual/en/latest/modeling/meshes/editing/mesh/merge.html",
+        "https://docs.blender.org/manual/en/latest/modeling/meshes/editing/edge/bevel.html",
+        "https://docs.blender.org/manual/en/latest/modeling/meshes/editing/face/inset_faces.html",
+        "https://docs.blender.org/manual/en/latest/editors/3dview/controls/proportional_editing.html",
+        "https://docs.blender.org/manual/en/latest/modeling/meshes/selecting/loops.html"
+      ],
+      "search_queries": [
+        "blender mesh extrude bevel loop cut",
+        "blender proportional editing merge topology",
+        "blender edit mode quad topology guide"
+      ],
+      "video_queries": [
+        "blender edit mode extrude loop cut",
+        "blender quad topology poles modeling"
+      ],
+      "practice_goal": "Entrar en Edit Mode, subdividir o insertar loop cut, extruir geometria en eje Z con medida numerica y escalar observando el cambio limpio."
+    },
+    {
+      "id": "topologia_facial",
+      "name": "Topologia Facial y Proporciones Anime",
+      "description": "Flujo de edge loops alrededor de ojos, nariz, boca y mejillas, control de silueta 3/4 y proporciones estilizadas anime en Blender.",
+      "seed_subtopics": [
+        "edge loops concentricos alrededor de ojos y mascarilla",
+        "bucle nasolabial y flujo de boca y menton",
+        "puente nasal y plano de mejillas estilizadas",
+        "proporciones faciales anime en vista frontal y perfil",
+        "uso de modificador Mirror con Clipping activado"
+      ],
+      "seed_urls": [
+        "https://docs.blender.org/manual/en/latest/modeling/modifiers/generate/mirror.html",
+        "https://docs.blender.org/manual/en/latest/modeling/modifiers/generate/subdivision_surface.html",
+        "https://docs.blender.org/manual/en/latest/modeling/meshes/editing/mesh/knife_topology_tool.html",
+        "https://docs.blender.org/manual/en/latest/modeling/meshes/tools/poly_build.html"
+      ],
+      "search_queries": [
+        "blender anime face topology loops",
+        "blender stylized head modeling mirror",
+        "blender anime head proportions mesh"
+      ],
+      "video_queries": [
+        "blender anime head face topology",
+        "blender stylized anime face modeling"
+      ],
+      "practice_goal": "Anadir UV Sphere con F3, estirar proporciones faciales en eje Z y subdividir en Edit Mode revisando vista frontal y perfil."
+    },
+    {
+      "id": "curvas_y_cabello",
+      "name": "Curvas y Cabello Anime en Viewport",
+      "description": "Creacion de mechones de cabello estilizado usando curvas Bezier y Path, Bevel y Taper profiles, tilt (Ctrl+T) y grosor por punto (Alt+S).",
+      "seed_subtopics": [
+        "curvas Bezier y NURBS Path con F3 Add Bezier",
+        "perfil Bevel Object y Taper Object para mechones en cinta",
+        "ajuste de radio Alt+S e inclinacion Ctrl+T por vertice de curva",
+        "capas de flequillo mechones laterales y coletas",
+        "conversion limpia de curva a malla editable"
+      ],
+      "seed_urls": [
+        "https://docs.blender.org/manual/en/latest/modeling/curves/structure.html",
+        "https://docs.blender.org/manual/en/latest/modeling/curves/properties/geometry.html",
+        "https://docs.blender.org/manual/en/latest/modeling/curves/editing/control_points.html",
+        "https://docs.blender.org/manual/en/latest/modeling/curves/editing/curve.html"
+      ],
+      "search_queries": [
+        "blender anime hair bezier curve",
+        "blender stylized hair curve bevel",
+        "blender curve tilt radius hair"
+      ],
+      "video_queries": [
+        "blender anime hair bezier curve",
+        "blender stylized hair curves bevel"
+      ],
+      "practice_goal": "Anadir una curva Bezier mediante F3 Add Bezier, entrar en Edit Mode, extruir un mechon en Z/X y ajustar radio con Alt+S o tilt con Ctrl+T."
+    },
+    {
+      "id": "sculpt_y_anatomia",
+      "name": "Sculpting y Bloqueo Anatomico",
+      "description": "Uso de Sculpt Mode con brochas Grab, Clay Strips, Smooth y Crease, simetria en X, Voxel Remesh y bloqueo de proporciones anatomicas.",
+      "seed_subtopics": [
+        "cambio a Sculpt Mode via F3 y configuracion de simetria X",
+        "brocha Grab para silueta y proporciones generales",
+        "brocha Clay Strips para construir planos musculares y volumen",
+        "brocha Smooth y Crease para transiciones y pliegues",
+        "Voxel Remesh manual via F3 en Sculpt Mode"
+      ],
+      "seed_urls": [
+        "https://docs.blender.org/manual/en/latest/sculpt_paint/sculpting/index.html",
+        "https://docs.blender.org/manual/en/latest/sculpt_paint/sculpting/brushes/grab.html",
+        "https://docs.blender.org/manual/en/latest/sculpt_paint/sculpting/brushes/clay_strips.html",
+        "https://docs.blender.org/manual/en/latest/sculpt_paint/sculpting/brushes/smooth.html",
+        "https://docs.blender.org/manual/en/latest/sculpt_paint/sculpting/brushes/crease.html",
+        "https://docs.blender.org/manual/en/latest/sculpt_paint/sculpting/tool_settings/remesh.html"
+      ],
+      "search_queries": [
+        "blender sculpt mode character blockout",
+        "blender sculpt grab clay remesh",
+        "blender anime character sculpting guide"
+      ],
+      "video_queries": [
+        "blender sculpt character anatomy blockout",
+        "blender sculpt grab clay smooth"
+      ],
+      "practice_goal": "Anadir y subdividir una UV Sphere con F3, entrar a Sculpt Mode y aplicar trazos visibles de deformacion con la brocha Grab."
+    },
+    {
+      "id": "toon_shader_ui",
+      "name": "Toon Shader y Lineart desde la Interfaz",
+      "description": "Construccion manual de cel-shading en Shader Editor con Diffuse/Principled y ColorRamp Constant, normales editadas con Data Transfer y contorno Solidify inverted hull.",
+      "seed_subtopics": [
+        "Shader Editor manual Diffuse y ColorRamp Constant",
+        "sombreado suave y Material Preview en viewport",
+        "normales suaves faciales con modificador Data Transfer",
+        "contorno anime con modificador Solidify y Flip Normals",
+        "configuracion de Backface Culling en propiedades de material"
+      ],
+      "seed_urls": [
+        "https://docs.blender.org/manual/en/latest/render/shader_nodes/shader/principled.html",
+        "https://docs.blender.org/manual/en/latest/render/shader_nodes/shader/diffuse.html",
+        "https://docs.blender.org/manual/en/latest/interface/controls/templates/color_ramp.html",
+        "https://docs.blender.org/manual/en/latest/modeling/modifiers/generate/solidify.html",
+        "https://docs.blender.org/manual/en/latest/modeling/modifiers/modify/data_transfer.html"
+      ],
+      "search_queries": [
+        "blender anime cel shader colorramp",
+        "blender solidify inverted hull outline",
+        "blender anime face custom normals"
+      ],
+      "video_queries": [
+        "blender anime toon shader eevee",
+        "blender anime outline solidify normals"
+      ],
+      "practice_goal": "Anadir UV Sphere, aplicar Shade Smooth con F3 y cambiar el viewport a Material Preview verificando cambio claro de sombreado y silueta."
+    },
+    {
+      "id": "rigging_y_expresiones",
+      "name": "Rigging Manual y Expresiones Faciales",
+      "description": "Creacion manual de Armature con huesos via F3, parentado con Automatic Weights, refinado en Weight Paint y creacion de Shape Keys en el panel Data.",
+      "seed_subtopics": [
+        "creacion y extrusion de huesos de Armature en Edit Mode",
+        "nomenclatura simetrica .L y .R y X-Axis Mirror",
+        "parentado de malla a Armature con Automatic Weights",
+        "ajuste de deformaciones en Weight Paint Mode",
+        "creacion de expresiones faciales con Shape Keys en panel Data"
+      ],
+      "seed_urls": [
+        "https://docs.blender.org/manual/en/latest/animation/armatures/bones/editing/extrude.html",
+        "https://docs.blender.org/manual/en/latest/sculpt_paint/weight_paint/introduction.html",
+        "https://docs.blender.org/manual/en/latest/animation/shape_keys/introduction.html"
+      ],
+      "search_queries": [
+        "blender armature rigging weight paint",
+        "blender anime facial shape keys",
+        "blender character rigging manual bones"
+      ],
+      "video_queries": [
+        "blender rigging armature weight paint",
+        "blender anime facial shape keys"
+      ],
+      "practice_goal": "Anadir Armature con F3 Add Single Bone, entrar en Edit Mode y extruir una cadena de huesos en Z y X verificable en viewport."
+    }
+  ]
+}
