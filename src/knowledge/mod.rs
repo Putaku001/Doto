@@ -622,6 +622,30 @@ pub fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<(), S
         }
     }
 
+    // Strict v3.5.4 corruption guard: if existing target JSON on disk is corrupted, quarantine it
+    // immutably (`<target>.corrupt.<ts>`) and NEVER overwrite target or its `.bak` backup!
+    if target.is_file() {
+        if let Ok(existing_raw) = fs::read_to_string(target) {
+            if !existing_raw.trim().is_empty()
+                && serde_json::from_str::<serde_json::Value>(&existing_raw).is_err()
+            {
+                let q = crate::core::mind::causal_graph::quarantine_corrupted_file(target).ok();
+                crate::core::logger::log_error(
+                    "knowledge",
+                    &format!(
+                        "JSON local corrupto en '{}' -> cuarentena={:?}; .bak y archivo preservados",
+                        target.display(),
+                        q.as_ref().map(|p| p.display().to_string())
+                    ),
+                );
+                return Err(format!(
+                    "No-Clobber Guard (LocalCorrupted): '{}' contiene JSON corrupto; preservado en cuarentena y .bak intacto.",
+                    target.display()
+                ));
+            }
+        }
+    }
+
     let tmp_path = target.with_extension("json.tmp");
     let serialized = serde_json::to_string_pretty(value)
         .map_err(|e| format!("Error formateando JSON para '{}': {e}", target.display()))?;
@@ -645,6 +669,18 @@ pub fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<(), S
         )
     })?;
     drop(file);
+
+    // Generate automatic `.bak` backup before replacing an existing non-empty knowledge file
+    if target.is_file() {
+        if let Ok(meta) = fs::metadata(target) {
+            if meta.len() > 2 {
+                let mut bak_os = target.as_os_str().to_os_string();
+                bak_os.push(".bak");
+                let bak_path = PathBuf::from(bak_os);
+                let _ = fs::copy(target, &bak_path);
+            }
+        }
+    }
 
     fs::rename(&tmp_path, target).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);

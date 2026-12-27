@@ -11,6 +11,7 @@ use crate::core::bootstrap::{
 use crate::core::cloud_drive::DriveSyncClient;
 use crate::core::engine_v35::{run_causal_learning_session, run_v35_smoke_test, V35LearnOptions};
 use crate::core::logger;
+use crate::core::mind::causal_graph::DEFAULT_CAUSAL_GRAPH_PATH;
 use crate::core::mind::CausalGraph;
 use crate::core::senses::LiveSenses;
 use crate::core::{registered_branches_summary, ToolAdapter, CORE_VERSION};
@@ -31,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const HELP_TEXT: &str = r#"Comandos de Doto Core v3.5 (0% LLM | Sentidos GPU | Mente Causal Rust | Drive Multi-Nodo):
+const HELP_TEXT: &str = r#"Comandos de Doto Core.3.5.4 (0% LLM | Sentidos GPU | Mente Causal Rust | Drive Multi-Nodo):
 
   Aprendizaje Causal Universal (cualquier tema: Hardware, Code, Anatomia, Arte, etc.):
     aprende hardware de pc
@@ -194,8 +195,10 @@ pub fn run() -> Result<(), String> {
 
     let mut senses = LiveSenses::initialize(DEFAULT_RUNTIME_DIR);
     let drive = DriveSyncClient::from_default_env()?;
+    let primary_graph_path = PathBuf::from(DEFAULT_CAUSAL_GRAPH_PATH);
     let mut causal_graph = CausalGraph::new();
-    let initial_sync = drive.sync_bidirectional(&mut causal_graph)?;
+    // Strict v3.5.1 Boot Sequence: load local -> merge remote Drive -> mark hydrated=true
+    let initial_sync = drive.hydrate_on_boot(&mut causal_graph, &primary_graph_path)?;
 
     let mut store = KnowledgeStore::open_default()?;
     let curriculum = Curriculum::load_or_default(Path::new("config/curriculum.json"));
@@ -255,7 +258,12 @@ pub fn run() -> Result<(), String> {
 
         let lower = normalize_spanish(trimmed);
         if matches!(lower.as_str(), "salir" | "exit" | "quit") {
-            let _ = drive.sync_bidirectional(&mut causal_graph);
+            if causal_graph.is_hydrated() && !causal_graph.is_empty() {
+                let _ = drive.sync_bidirectional_with_primary(
+                    &mut causal_graph,
+                    Some(&primary_graph_path),
+                );
+            }
             let _ = store.save_atomic();
             println!(
                 "Shard causal guardado en {} ({} nodos). Hasta pronto.",
@@ -402,13 +410,16 @@ fn handle_line(
 
     if norm == "drive login" || norm == "login drive" {
         let _tok = drive.interactive_oauth_login()?;
-        let sync = drive.sync_bidirectional(causal_graph)?;
-        println!("Google Drive conectado: {}", sync.note);
+        let sync = drive.reconnect_after_login(causal_graph, Path::new(DEFAULT_CAUSAL_GRAPH_PATH))?;
+        println!("Google Drive reconexion ({:?}): {}", sync.mode, sync.note);
         return Ok(());
     }
 
     if norm == "drive status" || norm == "drive sync" || norm == "sync" {
-        let sync = drive.sync_bidirectional(causal_graph)?;
+        let sync = drive.sync_bidirectional_with_primary(
+            causal_graph,
+            Some(Path::new(DEFAULT_CAUSAL_GRAPH_PATH)),
+        )?;
         println!(
             "Multi-Nodo [{}]: {:?} | shard: {} | shards fusionados: {} | nodos causales: {}",
             sync.node_id,

@@ -25,7 +25,7 @@ pub use crate::hands::KillSwitch;
 pub use crate::knowledge::{self, write_json_atomic};
 
 /// Version tag of the shared domain-agnostic Core substrate.
-pub const CORE_VERSION: &str = "Core.3.5.0";
+pub const CORE_VERSION: &str = "Core.3.5.4";
 
 /// Domain-agnostic binary self-critique verdict shared across all Doto branches (`V.Art`, `V.Pro.0`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

@@ -7,13 +7,17 @@
 //! - What outcome was expected vs. what real evidence was measured
 //! - Exact `success_count`, `fail_count`, `mastery_score (0.0..=1.0)`, `source_video`, `node_id`, `updated_at`.
 
+use crate::core::logger;
 use crate::core::senses::SensoryEvent;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_CAUSAL_GRAPH_PATH: &str = "knowledge/causal_graph.jsonl";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MasteryTrend {
@@ -48,10 +52,39 @@ pub struct ConceptNode {
     pub mastery_score: f32,
     pub source_video: String,
     pub node_id: String,
+    /// Immutable original creator node ID (auto-populated from `node_id` on legacy JSONL load).
+    #[serde(default)]
+    pub origin_node: String,
+    /// Additive sorted set of every node that created or co-verified this concept (never loses authorship).
+    #[serde(default)]
+    pub contributors: BTreeSet<String>,
     pub updated_at: String,
 }
 
 impl ConceptNode {
+    /// Ensures `origin_node` and `contributors` are always populated (backward compatible with legacy JSONL).
+    pub fn normalize_authorship(&mut self) {
+        let nid = self.node_id.trim().to_string();
+        let orig = self.origin_node.trim().to_string();
+        if orig.is_empty() && !nid.is_empty() {
+            self.origin_node = nid.clone();
+        }
+        if !self.origin_node.trim().is_empty() {
+            self.contributors.insert(self.origin_node.trim().to_string());
+        }
+        if !nid.is_empty() {
+            self.contributors.insert(nid);
+        }
+    }
+
+    /// Returns `true` if `node_id` created, owns, or co-verified this concept.
+    pub fn belongs_to_node(&self, candidate_node_id: &str) -> bool {
+        let cand = candidate_node_id.trim();
+        if cand.is_empty() {
+            return false;
+        }
+        self.node_id == cand || self.origin_node == cand || self.contributors.contains(cand)
+    }
     /// Stable deterministic key used across all multi-node shards so identical concepts merge cleanly.
     pub fn stable_id(
         topic: &str,
@@ -89,6 +122,11 @@ impl ConceptNode {
         let precondition = precondition.into().trim().to_string();
         let expected_outcome = expected_outcome.into().trim().to_string();
         let id = Self::stable_id(&topic, &subtopic, &precondition, &action_sequence);
+        let owner = node_id.into().trim().to_string();
+        let mut contributors = BTreeSet::new();
+        if !owner.is_empty() {
+            contributors.insert(owner.clone());
+        }
         Self {
             id,
             topic,
@@ -99,10 +137,12 @@ impl ConceptNode {
             measured_evidence: Vec::new(),
             success_count: 0,
             fail_count: 0,
-            // New unverified hypothesis starts low until real practice verifies it
-            mastery_score: 0.15,
+            // Honest v3.5.1+ baseline: 0% until real sensory or environment verification succeeds
+            mastery_score: 0.0,
             source_video: source_video.into(),
-            node_id: node_id.into(),
+            origin_node: owner.clone(),
+            node_id: owner,
+            contributors,
             updated_at: Utc::now().to_rfc3339(),
         }
     }
@@ -161,11 +201,123 @@ pub struct CausalGraph {
     /// Tracks last observed trend per `(topic_key, subtopic_key)` for live dashboard arrows (`↑`/`↓`/`•`).
     subtopic_trends: BTreeMap<(String, String), MasteryTrend>,
     topic_trends: BTreeMap<String, MasteryTrend>,
+    /// Step 1 of boot hydration: local disk/shards have been loaded cleanly.
+    local_loaded: bool,
+    /// Step 2 of boot hydration: remote Drive sync completed cleanly (or Drive is unconfigured/local-only).
+    /// Stays `false` if Drive returned HTTP 503/network error/corrupted shard so destructive writes stay blocked!
+    remote_synced: bool,
+    /// True if any local knowledge file or shard failed strict JSONL validation on load.
+    /// Locks destructive saves & `.bak` rotation while immutable `.corrupt.<ts>` quarantine preserves data.
+    local_corrupted: bool,
+    /// Immutable quarantine paths created during this session for corrupted local files.
+    quarantined_files: Vec<PathBuf>,
+    /// High-water mark of persisted node count seen on disk or remote shards (feeds No-Clobber Guard).
+    last_known_persisted_count: usize,
 }
 
 impl CausalGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_local_loaded(&self) -> bool {
+        self.local_loaded
+    }
+
+    pub fn is_remote_synced(&self) -> bool {
+        self.remote_synced
+    }
+
+    pub fn is_local_corrupted(&self) -> bool {
+        self.local_corrupted
+    }
+
+    pub fn quarantined_files(&self) -> &[PathBuf] {
+        &self.quarantined_files
+    }
+
+    /// True ONLY when local loading succeeded without corruption AND remote sync succeeded (or local-only).
+    pub fn is_hydrated(&self) -> bool {
+        self.local_loaded && self.remote_synced && !self.local_corrupted
+    }
+
+    pub fn set_hydrated(&mut self, hydrated: bool) {
+        if hydrated {
+            if !self.local_corrupted {
+                self.local_loaded = true;
+                self.remote_synced = true;
+                self.last_known_persisted_count =
+                    self.last_known_persisted_count.max(self.nodes.len());
+            }
+        } else {
+            self.remote_synced = false;
+        }
+    }
+
+    pub fn set_remote_synced(&mut self, synced: bool) {
+        self.remote_synced = synced;
+        if synced {
+            self.last_known_persisted_count = self.last_known_persisted_count.max(self.nodes.len());
+        }
+    }
+
+    pub fn mark_local_corrupted(&mut self, quarantine_path: Option<PathBuf>) {
+        self.local_corrupted = true;
+        self.remote_synced = false;
+        if let Some(qp) = quarantine_path {
+            if !self.quarantined_files.contains(&qp) {
+                self.quarantined_files.push(qp);
+            }
+        }
+    }
+
+    pub fn mark_local_loaded(&mut self) {
+        self.local_loaded = true;
+        self.last_known_persisted_count = self.last_known_persisted_count.max(self.nodes.len());
+    }
+
+    pub fn mark_remote_synced(&mut self) {
+        if !self.local_corrupted {
+            self.remote_synced = true;
+            self.last_known_persisted_count =
+                self.last_known_persisted_count.max(self.nodes.len());
+        }
+    }
+
+    /// Marks both local and remote hydration complete (ignored if local corruption lock is active).
+    pub fn mark_hydrated(&mut self) {
+        self.local_loaded = true;
+        if !self.local_corrupted {
+            self.remote_synced = true;
+        }
+        self.last_known_persisted_count = self.last_known_persisted_count.max(self.nodes.len());
+    }
+
+    pub fn last_known_persisted_count(&self) -> usize {
+        self.last_known_persisted_count
+    }
+
+    pub fn record_known_persisted_count(&mut self, count: usize) {
+        self.last_known_persisted_count = self.last_known_persisted_count.max(count);
+    }
+
+    pub fn count_nodes_for_filter(&self, only_node_id: Option<&str>) -> usize {
+        match only_node_id {
+            Some(filter) => self
+                .nodes
+                .values()
+                .filter(|n| n.belongs_to_node(filter))
+                .count(),
+            None => self.nodes.len(),
+        }
+    }
+
+    /// Explicitly clears memory (only for intentional user wipe/reset commands).
+    pub fn clear_explicit(&mut self) {
+        self.nodes.clear();
+        self.subtopic_trends.clear();
+        self.topic_trends.clear();
+        self.last_known_persisted_count = 0;
     }
 
     pub fn len(&self) -> usize {
@@ -176,11 +328,12 @@ impl CausalGraph {
         self.nodes.is_empty()
     }
 
-    /// Inserts or merges a hypothesis node without losing existing measured evidence.
-    pub fn upsert_concept(&mut self, node: ConceptNode) -> String {
+    /// Inserts or merges a hypothesis node without losing existing measured evidence or authorship.
+    pub fn upsert_concept(&mut self, mut node: ConceptNode) -> String {
+        node.normalize_authorship();
         let id = node.id.clone();
         if let Some(existing) = self.nodes.get_mut(&id) {
-            merge_concept_in_place(existing, &node);
+            merge_concept_in_place(existing, &node, None);
         } else {
             self.nodes.insert(id.clone(), node);
         }
@@ -289,8 +442,8 @@ impl CausalGraph {
             node_mut.mastery_score = (before + step_gain).max(bayesian * 0.85).clamp(0.0, 1.0);
         } else {
             node_mut.fail_count = node_mut.fail_count.saturating_add(1);
-            // Real downward penalty on contradiction / failed practice (never stays pinned at 1.0)
-            let penalty = (before * 0.30).max(0.12);
+            // Controlled downward penalty on a real failed practice (never abruptly wipes to 0.0 on 1 fail)
+            let penalty = (before * 0.30).clamp(0.05, 0.22);
             node_mut.mastery_score = (before - penalty).clamp(0.0, 0.90);
         }
 
@@ -476,12 +629,13 @@ impl CausalGraph {
             })
     }
 
-    /// Serializes nodes belonging to `only_node_id` (or all nodes if `None`) to deterministic JSONL.
+    /// Serializes nodes belonging to `only_node_id` (created OR co-verified by that node,
+    /// preserving full authorship) or all nodes if `None` to deterministic JSONL.
     pub fn to_jsonl(&self, only_node_id: Option<&str>) -> String {
         let mut out = String::new();
         for node in self.nodes.values() {
             if let Some(filter) = only_node_id {
-                if node.node_id != filter {
+                if !node.belongs_to_node(filter) {
                     continue;
                 }
             }
@@ -493,20 +647,91 @@ impl CausalGraph {
         out
     }
 
-    /// Writes JSONL atomically (`.tmp` + rename) so Ctrl+C or power loss never corrupts shards.
+    /// Writes JSONL atomically (`.tmp` + `.bak` backup + `rename`) with strict No-Clobber Guard.
+    ///
+    /// Refuses to overwrite a populated file on disk (or a graph whose last known persisted state
+    /// had `> 0` nodes) with `0` nodes unless `save_jsonl_atomic_checked(..., true)` is explicitly called.
     pub fn save_jsonl_atomic(&self, path: &Path, only_node_id: Option<&str>) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("No se pudo crear directorio '{}': {e}", parent.display()))?;
+        self.save_jsonl_atomic_checked(path, only_node_id, false)
+    }
+
+    /// Checked atomic persistence with explicit No-Clobber Guard + `.bak` backup before overwrite.
+    pub fn save_jsonl_atomic_checked(
+        &self,
+        path: &Path,
+        only_node_id: Option<&str>,
+        allow_explicit_clear: bool,
+    ) -> Result<(), String> {
+        let on_disk_count = count_jsonl_records_on_disk(path);
+        let writing_count = self.count_nodes_for_filter(only_node_id);
+
+        if !allow_explicit_clear {
+            // 0. Local Corruption Lock: NEVER overwrite a corrupted file or rotate/clobber its `.bak`!
+            if self.local_corrupted || file_on_disk_is_corrupted(path) {
+                return Err(format!(
+                    "No-Clobber Guard (LocalCorrupted): bloqueada escritura sobre '{}' y preservado .bak/cuarentena (local_corrupted={}).",
+                    path.display(),
+                    self.local_corrupted
+                ));
+            }
+            // 1. Refuse overwriting populated disk file before FULL hydration (local_loaded && remote_synced) completes
+            if !self.is_hydrated() && on_disk_count > 0 {
+                return Err(format!(
+                    "No-Clobber Guard: grafo aun no hidratado completamente (local_loaded={}, remote_synced={}); bloqueada escritura sobre '{}' ({on_disk_count} nodos en disco).",
+                    self.local_loaded,
+                    self.remote_synced,
+                    path.display()
+                ));
+            }
+            // 2. Refuse writing 0 nodes over a populated disk file or previously known populated graph
+            if (self.nodes.is_empty() || writing_count == 0)
+                && (on_disk_count > 0 || (only_node_id.is_none() && self.last_known_persisted_count > 0))
+            {
+                return Err(format!(
+                    "No-Clobber Guard: bloqueada escritura vacia (0 nodos) sobre '{}' (en disco: {}, ultimo estado conocido: {}).",
+                    path.display(),
+                    on_disk_count,
+                    self.last_known_persisted_count
+                ));
+            }
         }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("No se pudo crear directorio '{}': {e}", parent.display()))?;
+            }
+        }
+
         let payload = self.to_jsonl(only_node_id);
-        let tmp = path.with_extension("jsonl.tmp");
-        fs::write(&tmp, payload.as_bytes())
-            .map_err(|e| format!("Error escribiendo '{}': {e}", tmp.display()))?;
+        let tmp = append_suffix(path, ".tmp");
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp)
+                .map_err(|e| format!("Error creando temporal '{}': {e}", tmp.display()))?;
+            f.write_all(payload.as_bytes())
+                .map_err(|e| format!("Error escribiendo '{}': {e}", tmp.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("Error sincronizando '{}': {e}", tmp.display()))?;
+        }
+
+        // Create automatic `.bak` backup before replacing an existing populated file
+        if path.is_file() && on_disk_count > 0 {
+            let bak = append_suffix(path, ".bak");
+            let bak_tmp = append_suffix(path, ".bak.tmp");
+            if fs::copy(path, &bak_tmp).is_ok() {
+                if bak.exists() {
+                    let _ = fs::remove_file(&bak);
+                }
+                let _ = fs::rename(&bak_tmp, &bak);
+            }
+        }
+
         if path.exists() {
             let _ = fs::remove_file(path);
         }
         fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
             format!(
                 "Error renombrando '{}' -> '{}': {e}",
                 tmp.display(),
@@ -516,18 +741,68 @@ impl CausalGraph {
     }
 
     /// Loads and deterministically merges a JSONL file from disk into the in-memory graph.
+    /// Strict v3.5.4 corruption handling: if ANY line in the local file is corrupted, copies it into
+    /// an immutable timestamped quarantine (`<name>.corrupt.<unix_ts>`) WITHOUT touching `.bak`,
+    /// locks destructive writes (`local_corrupted = true`, `hydrated = false`), and logs the error.
     pub fn load_and_merge_file(&mut self, path: &Path) -> Result<ShardMergeReport, String> {
+        self.load_and_merge_file_for_node(path, None)
+    }
+
+    pub fn load_and_merge_file_for_node(
+        &mut self,
+        path: &Path,
+        local_node_id: Option<&str>,
+    ) -> Result<ShardMergeReport, String> {
         if !path.is_file() {
             return Ok(ShardMergeReport::default());
         }
         let content = fs::read_to_string(path)
             .map_err(|e| format!("No se pudo leer shard '{}': {e}", path.display()))?;
-        Ok(self.merge_jsonl_str(&content))
+
+        if let Err(bad_lines) = validate_jsonl_strict(&content) {
+            let quarantine_path = quarantine_corrupted_file(path).ok();
+            self.mark_local_corrupted(quarantine_path.clone());
+            let details: Vec<String> = bad_lines
+                .iter()
+                .map(|(ln, msg)| format!("linea {ln}: {msg}"))
+                .collect();
+            logger::log_error(
+                "causal_graph",
+                &format!(
+                    "LocalCorrupted en '{}' ({}) | cuarentena={:?} | .bak preservado y guardado bloqueado",
+                    path.display(),
+                    details.join("; "),
+                    quarantine_path.as_ref().map(|p| p.display().to_string())
+                ),
+            );
+            // Salvage valid lines into memory for read-only inspection while keeping writes locked
+            let mut rep = self.merge_jsonl_str_for_node(&content, local_node_id);
+            rep.malformed_lines = rep.malformed_lines.max(bad_lines.len());
+            self.record_known_persisted_count(self.nodes.len().max(1));
+            return Ok(rep);
+        }
+
+        let rep = self.merge_jsonl_str_for_node(&content, local_node_id);
+        let disk_count = count_jsonl_records_str(&content);
+        self.record_known_persisted_count(disk_count);
+        self.record_known_persisted_count(self.nodes.len());
+        Ok(rep)
     }
 
     /// Conflict-free deterministic merge of any remote/peer JSONL shard string into `self`.
-    /// Order-independent across multiple PCs (`pc_1`, `pc_2`, `pc_3`, `pc_4`), zero duplicates.
+    /// Order-independent across multiple PCs (`pc_1`, `pc_2`, `pc_3`, `pc_4`), zero duplicates,
+    /// and strictly additive authorship (`origin_node` + `contributors` preserved).
     pub fn merge_jsonl_str(&mut self, content: &str) -> ShardMergeReport {
+        self.merge_jsonl_str_for_node(content, None)
+    }
+
+    /// Deterministic merge that also preserves `local_node_id` as active `node_id` whenever the
+    /// local PC authored or co-verified a shared concept (while keeping `origin_node` & `contributors`).
+    pub fn merge_jsonl_str_for_node(
+        &mut self,
+        content: &str,
+        local_node_id: Option<&str>,
+    ) -> ShardMergeReport {
         let mut report = ShardMergeReport::default();
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -546,12 +821,14 @@ impl CausalGraph {
                     &incoming.action_sequence,
                 );
             }
+            incoming.normalize_authorship();
 
             if let Some(existing) = self.nodes.get_mut(&incoming.id) {
+                existing.normalize_authorship();
                 if existing == &incoming {
                     report.skipped_duplicates += 1;
                 } else {
-                    merge_concept_in_place(existing, &incoming);
+                    merge_concept_in_place(existing, &incoming, local_node_id);
                     report.updated += 1;
                 }
             } else {
@@ -563,7 +840,39 @@ impl CausalGraph {
     }
 }
 
-fn merge_concept_in_place(target: &mut ConceptNode, incoming: &ConceptNode) {
+fn merge_concept_in_place(
+    target: &mut ConceptNode,
+    incoming: &ConceptNode,
+    local_node_id: Option<&str>,
+) {
+    target.normalize_authorship();
+
+    // Immutable origin + strictly additive contributors (NEVER drop authorship across PCs!)
+    if target.origin_node.trim().is_empty() && !incoming.origin_node.trim().is_empty() {
+        target.origin_node = incoming.origin_node.trim().to_string();
+    }
+    if !incoming.origin_node.trim().is_empty() {
+        target
+            .contributors
+            .insert(incoming.origin_node.trim().to_string());
+    }
+    if !incoming.node_id.trim().is_empty() {
+        target
+            .contributors
+            .insert(incoming.node_id.trim().to_string());
+    }
+    for c in &incoming.contributors {
+        if !c.trim().is_empty() {
+            target.contributors.insert(c.trim().to_string());
+        }
+    }
+    // Never overwrite local node ownership when merging a remote shard into the local PC
+    if let Some(local_nid) = local_node_id {
+        if target.belongs_to_node(local_nid) {
+            target.node_id = local_nid.to_string();
+        }
+    }
+
     // Union measured_evidence preserving deduplicated deterministic order
     let mut ev_set: BTreeSet<String> = target.measured_evidence.iter().cloned().collect();
     for ev in &incoming.measured_evidence {
@@ -576,21 +885,36 @@ fn merge_concept_in_place(target: &mut ConceptNode, incoming: &ConceptNode) {
     target.measured_evidence = merged_ev;
 
     // Take max counters (CRDT grow-only counters per concept) so merging in any order is commutative & idempotent
+    let incoming_practiced = incoming.success_count > 0 || incoming.fail_count > 0;
+    let target_practiced = target.success_count > 0 || target.fail_count > 0;
     target.success_count = target.success_count.max(incoming.success_count);
     target.fail_count = target.fail_count.max(incoming.fail_count);
 
-    // Prefer fresher timestamp metadata while keeping deterministic mastery score
-    if incoming.updated_at > target.updated_at {
+    // STRICT v3.5.3 RULE: Repeating an unpracticed observation (success_count=0, fail_count=0,
+    // mastery_score=0.0) MUST NEVER reset or reduce a previously verified `mastery_score`!
+    if incoming_practiced {
+        if !target_practiced || incoming.updated_at > target.updated_at {
+            target.updated_at = incoming.updated_at.clone();
+            target.mastery_score = incoming.mastery_score.clamp(0.0, 1.0);
+            if !incoming.expected_outcome.is_empty() {
+                target.expected_outcome = incoming.expected_outcome.clone();
+            }
+            if !incoming.source_video.is_empty() {
+                target.source_video = incoming.source_video.clone();
+            }
+        } else if incoming.updated_at == target.updated_at {
+            target.mastery_score = target.mastery_score.max(incoming.mastery_score).clamp(0.0, 1.0);
+        }
+    } else if !target_practiced && incoming.updated_at > target.updated_at {
+        // Both unpracticed: update descriptive metadata without ever lowering mastery_score
         target.updated_at = incoming.updated_at.clone();
-        target.mastery_score = incoming.mastery_score.clamp(0.0, 1.0);
+        target.mastery_score = target.mastery_score.max(incoming.mastery_score).clamp(0.0, 1.0);
         if !incoming.expected_outcome.is_empty() {
             target.expected_outcome = incoming.expected_outcome.clone();
         }
         if !incoming.source_video.is_empty() {
             target.source_video = incoming.source_video.clone();
         }
-    } else if incoming.updated_at == target.updated_at {
-        target.mastery_score = target.mastery_score.max(incoming.mastery_score).clamp(0.0, 1.0);
     }
 }
 
@@ -624,6 +948,131 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         out.push_str("...");
         out
     }
+}
+
+/// Strictly validates every non-empty line in a JSONL shard before merging or overwriting.
+/// Returns `Ok(valid_count)` only if ALL non-empty lines deserialize cleanly into valid `ConceptNode`s;
+/// otherwise returns `Err` listing `(1_based_line_number, reason)` for every corrupted line.
+pub fn validate_jsonl_strict(content: &str) -> Result<usize, Vec<(usize, String)>> {
+    let mut valid = 0usize;
+    let mut errors = Vec::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line_no = idx + 1;
+        match serde_json::from_str::<ConceptNode>(line) {
+            Ok(node) => {
+                if node.topic.trim().is_empty() || node.subtopic.trim().is_empty() {
+                    errors.push((
+                        line_no,
+                        "ConceptNode invalido: topic o subtopic vacio".to_string(),
+                    ));
+                } else {
+                    valid += 1;
+                }
+            }
+            Err(e) => {
+                errors.push((line_no, format!("JSON corrupto: {e}")));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(valid)
+    } else {
+        Err(errors)
+    }
+}
+
+pub fn count_jsonl_records_str(content: &str) -> usize {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| serde_json::from_str::<ConceptNode>(l).is_ok())
+        .count()
+}
+
+pub fn count_jsonl_records_on_disk(path: &Path) -> usize {
+    let Ok(content) = fs::read_to_string(path) else {
+        return 0;
+    };
+    count_jsonl_records_str(&content)
+}
+
+/// Returns `true` if `path` exists on disk and fails strict JSONL validation (corrupted local file).
+pub fn file_on_disk_is_corrupted(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    match fs::read_to_string(path) {
+        Ok(content) => validate_jsonl_strict(&content).is_err(),
+        Err(_) => true,
+    }
+}
+
+/// Copies a corrupted local file into an immutable timestamped quarantine (`<name>.corrupt.<unix_ts>`)
+/// WITHOUT touching or overwriting any existing `.bak` or earlier `.corrupt.*` quarantine files.
+/// Idempotent across repeated restarts: if an identical-bytes quarantine already exists for this
+/// file, returns that immutable quarantine path without overwriting anything.
+pub fn quarantine_corrupted_file(path: &Path) -> Result<PathBuf, String> {
+    let raw = fs::read(path)
+        .map_err(|e| format!("No se pudo leer archivo corrupto '{}': {e}", path.display()))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("causal_graph.jsonl");
+    let prefix = format!("{base_name}.corrupt.");
+
+    // If an identical immutable quarantine already exists from a prior restart, reuse it safely
+    if let Ok(entries) = fs::read_dir(parent) {
+        let mut existing: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|n| n.starts_with(&prefix))
+                        .unwrap_or(false)
+            })
+            .collect();
+        existing.sort();
+        for cand in existing {
+            if let Ok(prev_bytes) = fs::read(&cand) {
+                if prev_bytes == raw {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+
+    let unix_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut candidate = append_suffix(path, &format!(".corrupt.{unix_ts}"));
+    let mut seq = 1u32;
+    while candidate.exists() {
+        candidate = append_suffix(path, &format!(".corrupt.{unix_ts}.{seq}"));
+        seq = seq.saturating_add(1);
+    }
+
+    fs::write(&candidate, &raw).map_err(|e| {
+        format!(
+            "No se pudo escribir cuarentena '{}': {e}",
+            candidate.display()
+        )
+    })?;
+    Ok(candidate)
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
 }
 
 #[cfg(test)]
@@ -663,8 +1112,8 @@ mod tests {
             "pc_1",
         ));
 
-        // Initial global mastery = average(0.15, 0.15) * 100 = 15%
-        assert!((graph.topic_mastery_pct("hardware de pc") - 15.0).abs() < 0.01);
+        // Honest v3.5.1 initial global mastery = 0% until verified
+        assert_eq!(graph.topic_mastery_pct("hardware de pc"), 0.0);
 
         // GPU succeeds twice -> rises cleanly
         let u1 = graph
@@ -677,10 +1126,13 @@ mod tests {
             .unwrap();
         assert!(u2.after_score > u1.after_score);
 
-        let after_gpu_ok = graph.topic_mastery_pct("hardware de pc");
-        assert!(after_gpu_ok > 25.0);
+        // CPU passes once then fails -> rises then drops & flags needs_refocus
+        let _ = graph
+            .record_practice_outcome(&cpu_id, true, "nucleos fisicos medidos", None)
+            .unwrap();
+        let before_cpu_fail = graph.topic_mastery_pct("hardware de pc");
+        assert!(before_cpu_fail > 25.0);
 
-        // CPU fails practice -> mastery_score drops & flags needs_refocus
         let u_fail = graph
             .record_practice_outcome(
                 &cpu_id,
@@ -702,9 +1154,10 @@ mod tests {
             (actual_global - expected_global).abs() < 0.05,
             "expected {expected_global}, got {actual_global}"
         );
-        assert!(actual_global < after_gpu_ok);
+        assert!(actual_global < before_cpu_fail);
 
         // Atomic JSONL roundtrip in tempdir
+        graph.mark_hydrated();
         let dir = unique_temp_dir("roundtrip");
         let file = dir.join("pc_1.jsonl");
         graph.save_jsonl_atomic(&file, Some("pc_1")).unwrap();
@@ -713,6 +1166,313 @@ mod tests {
         assert_eq!(rep.inserted, 2);
         assert_eq!(reloaded.len(), 2);
         assert!((reloaded.topic_mastery_pct("hardware de pc") - actual_global).abs() < 0.05);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_clobber_guard_rejects_empty_save_over_populated_file_and_creates_bak_backup() {
+        let dir = unique_temp_dir("no_clobber");
+        let primary = dir.join("causal_graph.jsonl");
+
+        let mut graph = CausalGraph::new();
+        graph.mark_hydrated();
+        let id = graph.upsert_concept(ConceptNode::new_hypothesis(
+            "hardware de pc",
+            "gpu",
+            "vram_limit",
+            vec!["medir VRAM".into()],
+            "tope < 2GB",
+            "https://example.test/gpu",
+            "pc_1",
+        ));
+        graph
+            .record_practice_outcome(&id, true, "RTX 3050 verificada", None)
+            .unwrap();
+        graph.save_jsonl_atomic(&primary, None).unwrap();
+        assert_eq!(count_jsonl_records_on_disk(&primary), 1);
+
+        // Second save with an additional node MUST create a `.bak` backup of the prior version
+        graph.upsert_concept(ConceptNode::new_hypothesis(
+            "hardware de pc",
+            "procesador",
+            "cores",
+            vec!["contar nucleos".into()],
+            "hilos disponibles",
+            "https://example.test/cpu",
+            "pc_1",
+        ));
+        graph.save_jsonl_atomic(&primary, None).unwrap();
+        let bak_path = append_suffix(&primary, ".bak");
+        assert!(bak_path.is_file(), "Debe existir respaldo automatico .bak");
+        assert_eq!(count_jsonl_records_on_disk(&bak_path), 1);
+        assert_eq!(count_jsonl_records_on_disk(&primary), 2);
+
+        // 1. Unhydrated empty graph MUST be blocked from overwriting populated file
+        let empty_unhydrated = CausalGraph::new();
+        let err1 = empty_unhydrated.save_jsonl_atomic(&primary, None).unwrap_err();
+        assert!(err1.contains("No-Clobber Guard"), "err was: {err1}");
+        assert_eq!(count_jsonl_records_on_disk(&primary), 2);
+
+        // 2. Hydrated empty graph MUST STILL be blocked from overwriting populated file
+        let mut empty_hydrated = CausalGraph::new();
+        empty_hydrated.mark_hydrated();
+        let err2 = empty_hydrated.save_jsonl_atomic(&primary, None).unwrap_err();
+        assert!(err2.contains("No-Clobber Guard"), "err was: {err2}");
+        assert_eq!(count_jsonl_records_on_disk(&primary), 2);
+
+        // 3. Previously hydrated populated graph that lost its in-memory nodes MUST also be blocked
+        let mut wiped_in_mem = CausalGraph::new();
+        wiped_in_mem.load_and_merge_file(&primary).unwrap();
+        wiped_in_mem.mark_hydrated();
+        wiped_in_mem.nodes.clear();
+        let err3 = wiped_in_mem.save_jsonl_atomic(&primary, None).unwrap_err();
+        assert!(err3.contains("No-Clobber Guard"), "err was: {err3}");
+        assert_eq!(count_jsonl_records_on_disk(&primary), 2);
+
+        // 4. Explicit clear command (allow_explicit_clear = true) is allowed
+        wiped_in_mem.clear_explicit();
+        wiped_in_mem
+            .save_jsonl_atomic_checked(&primary, None, true)
+            .unwrap();
+        assert_eq!(count_jsonl_records_on_disk(&primary), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bidirectional_merge_between_two_nodes_preserves_own_records_and_authorship() {
+        // PC A has 2 own records (1 shared concept + 1 exclusive A)
+        let mut graph_a = CausalGraph::new();
+        graph_a.mark_hydrated();
+        let shared_a = graph_a.upsert_concept(ConceptNode::new_hypothesis(
+            "hardware de pc",
+            "gpu",
+            "vram_budget",
+            vec!["medir vram < 2GB".into()],
+            "evitar OOM",
+            "vid_shared",
+            "pc_a",
+        ));
+        graph_a
+            .record_practice_outcome(&shared_a, true, "evidencia_pc_a", None)
+            .unwrap();
+        graph_a.upsert_concept(ConceptNode::new_hypothesis(
+            "blender",
+            "cabello",
+            "curvas_bezier",
+            vec!["crear curva con taper".into()],
+            "mechon con volumen",
+            "vid_a",
+            "pc_a",
+        ));
+        let shard_a_before = graph_a.to_jsonl(Some("pc_a"));
+        assert_eq!(count_jsonl_records_str(&shard_a_before), 2);
+
+        // PC B has 2 own records (same shared concept + 1 exclusive B)
+        let mut graph_b = CausalGraph::new();
+        graph_b.mark_hydrated();
+        let shared_b = graph_b.upsert_concept(ConceptNode::new_hypothesis(
+            "hardware de pc",
+            "gpu",
+            "vram_budget",
+            vec!["medir vram < 2GB".into()],
+            "evitar OOM",
+            "vid_shared",
+            "pc_b",
+        ));
+        assert_eq!(shared_a, shared_b);
+        graph_b
+            .record_practice_outcome(&shared_b, true, "evidencia_pc_b", None)
+            .unwrap();
+        graph_b.upsert_concept(ConceptNode::new_hypothesis(
+            "rust",
+            "ownership",
+            "borrow_checker",
+            vec!["pasar referencia".into()],
+            "compila sin clonar",
+            "vid_b",
+            "pc_b",
+        ));
+        let shard_b_before = graph_b.to_jsonl(Some("pc_b"));
+        assert_eq!(count_jsonl_records_str(&shard_b_before), 2);
+
+        // Bidirectional merge: PC A pulls PC B, AND PC B pulls PC A (even when PC A loads first!)
+        graph_a.merge_jsonl_str_for_node(&shard_b_before, Some("pc_a"));
+
+        let mut graph_b_reboot = CausalGraph::new();
+        graph_b_reboot.mark_hydrated();
+        // Deliberately load pc_a BEFORE pc_b to reproduce the exact alphabetical overwrite bug!
+        graph_b_reboot.merge_jsonl_str_for_node(&shard_a_before, Some("pc_b"));
+        graph_b_reboot.merge_jsonl_str_for_node(&shard_b_before, Some("pc_b"));
+
+        // Global knowledge merged cleanly to 3 deduplicated concepts on BOTH PCs
+        assert_eq!(graph_a.len(), 3);
+        assert_eq!(graph_b_reboot.len(), 3);
+
+        // CRITICAL: NEITHER PC loses own shard records (both retain all 2 own records!)
+        let shard_a_after = graph_a.to_jsonl(Some("pc_a"));
+        let shard_b_after = graph_b_reboot.to_jsonl(Some("pc_b"));
+        assert_eq!(
+            count_jsonl_records_str(&shard_a_after),
+            2,
+            "pc_a no debe perder registros propios tras el merge"
+        );
+        assert_eq!(
+            count_jsonl_records_str(&shard_b_after),
+            2,
+            "pc_b no debe caer de 2 registros propios a 1 tras el merge"
+        );
+
+        // Both PCs preserve additive authorship (`contributors` contains BOTH pc_a and pc_b)
+        let node_on_a = graph_a.nodes.get(&shared_a).unwrap();
+        let node_on_b = graph_b_reboot.nodes.get(&shared_b).unwrap();
+        assert!(node_on_a.contributors.contains("pc_a"));
+        assert!(node_on_a.contributors.contains("pc_b"));
+        assert_eq!(node_on_a.node_id, "pc_a");
+        assert!(!node_on_a.origin_node.is_empty());
+
+        assert!(node_on_b.contributors.contains("pc_a"));
+        assert!(node_on_b.contributors.contains("pc_b"));
+        assert_eq!(node_on_b.node_id, "pc_b");
+        assert!(!node_on_b.origin_node.is_empty());
+    }
+
+    #[test]
+    fn repeating_observation_without_practice_preserves_28_33_mastery_exactly() {
+        let mut graph = CausalGraph::new();
+        graph.mark_hydrated();
+
+        let id = graph.upsert_concept(ConceptNode::new_hypothesis(
+            "hardware de pc",
+            "gpu",
+            "context=hardware de pc::gpu@t=0ms",
+            vec!["medir presupuesto VRAM".into()],
+            "evitar OOM en RTX 3050",
+            "real://hardware/gpu",
+            "pc_a",
+        ));
+
+        // Simulate verified mastery at exactly 28.33% (0.2833) with 1 recorded success
+        {
+            let node = graph.nodes.get_mut(&id).unwrap();
+            node.success_count = 1;
+            node.mastery_score = 0.2833;
+            node.updated_at = "2026-12-27T10:00:00Z".to_string();
+        }
+        assert!((graph.subtopic_mastery_pct("hardware de pc", "gpu") - 28.33).abs() < 0.01);
+
+        // Repeat observation WITHOUT practice (newer timestamp, success_count=0, mastery_score=0.0!)
+        let mut repeated_obs = ConceptNode::new_hypothesis(
+            "hardware de pc",
+            "gpu",
+            "context=hardware de pc::gpu@t=0ms",
+            vec!["medir presupuesto VRAM".into()],
+            "evitar OOM en RTX 3050",
+            "real://hardware/gpu",
+            "pc_a",
+        );
+        repeated_obs.updated_at = "2026-12-27T12:00:00Z".to_string(); // Strictly newer!
+        assert_eq!(repeated_obs.id, id);
+        assert_eq!(repeated_obs.mastery_score, 0.0);
+
+        graph.upsert_concept(repeated_obs);
+
+        // MUST preserve exact 28.33% mastery — NEVER drop to 0%!
+        let preserved = graph.subtopic_mastery_pct("hardware de pc", "gpu");
+        assert!(
+            (preserved - 28.33).abs() < 0.01,
+            "Observacion repetida sin practica bajo el dominio de 28.33% a {preserved:.2}%"
+        );
+        assert_eq!(graph.nodes.get(&id).unwrap().success_count, 1);
+    }
+
+    #[test]
+    fn corrupted_local_jsonl_preserves_quarantine_and_bak_across_three_consecutive_restarts() {
+        let dir = unique_temp_dir("corrupt_3_restarts");
+        let primary = dir.join("causal_graph.jsonl");
+        let bak_path = append_suffix(&primary, ".bak");
+
+        // 1. Seed a healthy prior primary file + healthy `.bak` backup
+        let mut healthy = CausalGraph::new();
+        healthy.mark_hydrated();
+        let id = healthy.upsert_concept(ConceptNode::new_hypothesis(
+            "hardware de pc",
+            "gpu",
+            "vram_limit",
+            vec!["medir VRAM".into()],
+            "tope 1800MB",
+            "vid_gpu",
+            "pc_a",
+        ));
+        healthy
+            .record_practice_outcome(&id, true, "medicion real OK", None)
+            .unwrap();
+        healthy.save_jsonl_atomic(&primary, None).unwrap();
+        // Trigger a second valid save so a healthy `.bak` exists
+        healthy.upsert_concept(ConceptNode::new_hypothesis(
+            "hardware de pc",
+            "procesador",
+            "cores",
+            vec!["contar hilos".into()],
+            "hilos medidos",
+            "vid_cpu",
+            "pc_a",
+        ));
+        healthy.save_jsonl_atomic(&primary, None).unwrap();
+        assert!(bak_path.is_file());
+        let original_bak_bytes = fs::read(&bak_path).unwrap();
+        assert!(!original_bak_bytes.is_empty());
+
+        // 2. Corrupt the local primary file on disk
+        let healthy_primary_str = fs::read_to_string(&primary).unwrap();
+        let corrupted_str = format!("{healthy_primary_str}{{\"id\":\"corrupt\", \"topic\": UNTERMINATED\n");
+        fs::write(&primary, corrupted_str.as_bytes()).unwrap();
+
+        // 3. Simulate 3 consecutive restarts (load -> detect corruption -> attempted save blocked!)
+        let mut quarantine_seen: Option<PathBuf> = None;
+        for restart in 1..=3 {
+            let mut rebooted = CausalGraph::new();
+            let rep = rebooted.load_and_merge_file(&primary).unwrap();
+            assert!(rep.malformed_lines >= 1, "Reinicio {restart} debe detectar corrupcion");
+            assert!(
+                rebooted.is_local_corrupted(),
+                "Reinicio {restart} debe mantener local_corrupted=true"
+            );
+            assert!(
+                !rebooted.is_hydrated(),
+                "Reinicio {restart} debe mantener hydrated=false"
+            );
+            assert!(
+                !rebooted.quarantined_files().is_empty(),
+                "Reinicio {restart} debe registrar archivo en cuarentena"
+            );
+            let qpath = rebooted.quarantined_files()[0].clone();
+            assert!(qpath.is_file(), "Cuarentena debe existir en reinicio {restart}");
+            assert_eq!(
+                fs::read_to_string(&qpath).unwrap(),
+                corrupted_str,
+                "Cuarentena inmutable debe conservar el contenido dañado exacto"
+            );
+            if let Some(ref first_q) = quarantine_seen {
+                assert_eq!(&qpath, first_q);
+            } else {
+                quarantine_seen = Some(qpath);
+            }
+
+            // Destructive save attempt on every restart MUST be rejected!
+            let save_err = rebooted.save_jsonl_atomic(&primary, None).unwrap_err();
+            assert!(save_err.contains("LocalCorrupted"), "err was: {save_err}");
+
+            // Healthy `.bak` MUST survive 100% untouched byte-for-byte after restart 1, 2, AND 3!
+            assert_eq!(
+                fs::read(&bak_path).unwrap(),
+                original_bak_bytes,
+                "El respaldo .bak sano fue alterado en el reinicio {restart}"
+            );
+            // Primary corrupted file MUST NOT be wiped or overwritten either
+            assert_eq!(fs::read_to_string(&primary).unwrap(), corrupted_str);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

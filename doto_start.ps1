@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Lanzador todo-en-uno de Doto Core v3.5 (0% LLM | Sentidos GPU | Mente Causal Rust | Drive Multi-Nodo).
+    Lanzador todo-en-uno de Doto Core.3.5.4 (0% LLM | Sentidos GPU | Mente Causal Rust | Drive Multi-Nodo).
 .DESCRIPTION
     1. Detecta automaticamente la GPU y VRAM disponible (sin iniciar llama-server ni modelos GGUF).
     2. Compila si hace falta (cargo build --release).
@@ -98,7 +98,7 @@ if (-not (Test-Path -LiteralPath $logsDir)) {
 
 try {
     Write-Host "================================================================" -ForegroundColor Cyan
-    Write-Host "  DOTO CORE v3.5 - 0% LLM | Sentidos GPU | Mente Causal Rust" -ForegroundColor Cyan
+    Write-Host "  DOTO Core.3.5.4 - 0% LLM | Sentidos GPU | Mente Causal Rust" -ForegroundColor Cyan
     Write-Host "================================================================" -ForegroundColor Cyan
 
     # 1. GPU telemetry (no llama-server, no GGUF models needed!)
