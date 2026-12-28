@@ -7,6 +7,7 @@
 //! - What outcome was expected vs. what real evidence was measured
 //! - Exact `success_count`, `fail_count`, `mastery_score (0.0..=1.0)`, `source_video`, `node_id`, `updated_at`.
 
+use crate::core::atomic_file::StagedFile;
 use crate::core::logger;
 use crate::core::senses::SensoryEvent;
 use chrono::Utc;
@@ -209,6 +210,9 @@ pub struct CausalGraph {
     /// True if any local knowledge file or shard failed strict JSONL validation on load.
     /// Locks destructive saves & `.bak` rotation while immutable `.corrupt.<ts>` quarantine preserves data.
     local_corrupted: bool,
+    /// Strict read-only mode (e.g. during `imagina` lab runs): physically forbids ANY disk write
+    /// over production `knowledge/` or Drive shards even if `allow_explicit_clear = true`.
+    read_only: bool,
     /// Immutable quarantine paths created during this session for corrupted local files.
     quarantined_files: Vec<PathBuf>,
     /// High-water mark of persisted node count seen on disk or remote shards (feeds No-Clobber Guard).
@@ -232,13 +236,81 @@ impl CausalGraph {
         self.local_corrupted
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+        if read_only {
+            self.remote_synced = false;
+        }
+    }
+
     pub fn quarantined_files(&self) -> &[PathBuf] {
         &self.quarantined_files
     }
 
-    /// True ONLY when local loading succeeded without corruption AND remote sync succeeded (or local-only).
+    /// Strictly read-only loader for `imagina` / lab isolation:
+    /// - Reads `primary_path` (and optionally `shards_dir/*.jsonl`) ONLY if they already exist.
+    /// - NEVER creates directories, NEVER writes `.tmp`/`.bak`/`.corrupt`, NEVER touches Google Drive.
+    /// - Returns a graph with `read_only = true` and `is_hydrated() == false` so all writes fail hard.
+    pub fn load_read_only(primary_path: &Path, shards_dir: Option<&Path>) -> Self {
+        let mut graph = Self::new();
+        graph.ensure_local_read_only_loaded(primary_path, shards_dir);
+        graph.read_only = true;
+        graph
+    }
+
+    /// Additively loads any existing local disk nodes from `primary_path` and `shards_dir/*.jsonl`
+    /// WITHOUT creating directories, WITHOUT modifying disk, and WITHOUT enabling destructive writes.
+    /// Separates local read availability (`local_loaded = true`) from write/sync permission (`is_write_enabled()`).
+    pub fn ensure_local_read_only_loaded(
+        &mut self,
+        primary_path: &Path,
+        shards_dir: Option<&Path>,
+    ) {
+        if primary_path.is_file() {
+            if let Ok(content) = fs::read_to_string(primary_path) {
+                let _ = self.merge_jsonl_str(&content);
+            }
+        }
+        if let Some(dir) = shards_dir {
+            if dir.is_dir() {
+                if let Ok(entries) = fs::read_dir(dir) {
+                    let mut files: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.extension()
+                                    .and_then(|s| s.to_str())
+                                    .map(|e| e.eq_ignore_ascii_case("jsonl"))
+                                    .unwrap_or(false)
+                        })
+                        .collect();
+                    files.sort();
+                    for f in files {
+                        if let Ok(content) = fs::read_to_string(&f) {
+                            let _ = self.merge_jsonl_str(&content);
+                        }
+                    }
+                }
+            }
+        }
+        self.local_loaded = true;
+        self.last_known_persisted_count = self.last_known_persisted_count.max(self.nodes.len());
+    }
+
+    /// True ONLY when local loading succeeded without corruption, remote sync succeeded (or local-only),
+    /// AND the graph is NOT in read-only mode.
     pub fn is_hydrated(&self) -> bool {
-        self.local_loaded && self.remote_synced && !self.local_corrupted
+        self.local_loaded && self.remote_synced && !self.local_corrupted && !self.read_only
+    }
+
+    /// Explicit alias separating write/sync permission (`write_enabled`) from read-only local load (`is_local_loaded`).
+    pub fn is_write_enabled(&self) -> bool {
+        self.is_hydrated()
     }
 
     pub fn set_hydrated(&mut self, hydrated: bool) {
@@ -662,6 +734,14 @@ impl CausalGraph {
         only_node_id: Option<&str>,
         allow_explicit_clear: bool,
     ) -> Result<(), String> {
+        // Hard physical lock for read-only graphs (imagina/lab): NEVER writes to disk under any circumstance!
+        if self.read_only {
+            return Err(format!(
+                "Read-Only Guard: prohibida cualquier escritura sobre '{}' desde un CausalGraph en modo solo-lectura.",
+                path.display()
+            ));
+        }
+
         let on_disk_count = count_jsonl_records_on_disk(path);
         let writing_count = self.count_nodes_for_filter(only_node_id);
 
@@ -705,33 +785,21 @@ impl CausalGraph {
 
         let payload = self.to_jsonl(only_node_id);
         let tmp = append_suffix(path, ".tmp");
-        {
-            use std::io::Write;
-            let mut f = fs::File::create(&tmp)
-                .map_err(|e| format!("Error creando temporal '{}': {e}", tmp.display()))?;
-            f.write_all(payload.as_bytes())
-                .map_err(|e| format!("Error escribiendo '{}': {e}", tmp.display()))?;
-            f.sync_all()
-                .map_err(|e| format!("Error sincronizando '{}': {e}", tmp.display()))?;
-        }
+        let pending = StagedFile::write(&tmp, payload.as_bytes())
+            .map_err(|e| format!("Error preparando temporal exclusivo '{}': {e}", tmp.display()))?;
 
         // Create automatic `.bak` backup before replacing an existing populated file
         if path.is_file() && on_disk_count > 0 {
             let bak = append_suffix(path, ".bak");
             let bak_tmp = append_suffix(path, ".bak.tmp");
-            if fs::copy(path, &bak_tmp).is_ok() {
-                if bak.exists() {
-                    let _ = fs::remove_file(&bak);
-                }
-                let _ = fs::rename(&bak_tmp, &bak);
-            }
+            let previous = fs::read(path)
+                .map_err(|e| format!("Error leyendo grafo previo '{}': {e}", path.display()))?;
+            StagedFile::write(&bak_tmp, &previous)
+                .and_then(|backup| backup.publish(&bak))
+                .map_err(|e| format!("Error guardando respaldo '{}': {e}", bak.display()))?;
         }
 
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
+        pending.publish(path).map_err(|e| {
             format!(
                 "Error renombrando '{}' -> '{}': {e}",
                 tmp.display(),

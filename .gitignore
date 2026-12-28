@@ -6,6 +6,7 @@ target/
 runtime/
 logs/
 /knowledge/
+/knowledge_lab/
 /output/
 /study_inbox/*
 !/study_inbox/README.txt

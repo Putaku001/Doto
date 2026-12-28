@@ -568,9 +568,14 @@ impl DriveSyncClient {
         let token = match self.load_or_refresh_token() {
             Ok(Some(tok)) => tok,
             Ok(None) => {
+                graph.ensure_local_read_only_loaded(
+                    primary_graph_path,
+                    Some(&self.config.local_shards_dir),
+                );
+                graph.set_remote_synced(false);
                 logger::log_error(
                     "cloud_drive",
-                    "Reconexion tras drive login fallo: token ausente -> remote_synced=false (guardado local bloqueado)",
+                    "Reconexion tras drive login fallo: token ausente -> remote_synced=false (nodos locales preservados, guardado bloqueado)",
                 );
                 return Ok(DriveSyncSummary {
                     mode: SyncMode::BootSyncIncomplete,
@@ -579,13 +584,18 @@ impl DriveSyncClient {
                     merged_shards: 0,
                     merge_report: ShardMergeReport::default(),
                     pushed_remote: false,
-                    note: "Reconexion fallida tras drive login (token no disponible; guardado destructivo bloqueado)".to_string(),
+                    note: "Reconexion fallida tras drive login (token no disponible; nodos locales preservados, guardado destructivo bloqueado)".to_string(),
                 });
             }
             Err(err) => {
+                graph.ensure_local_read_only_loaded(
+                    primary_graph_path,
+                    Some(&self.config.local_shards_dir),
+                );
+                graph.set_remote_synced(false);
                 logger::log_error(
                     "cloud_drive",
-                    &format!("Reconexion tras drive login fallo (token invalido: {err}) -> remote_synced=false"),
+                    &format!("Reconexion tras drive login fallo (token invalido: {err}) -> remote_synced=false (nodos locales preservados)"),
                 );
                 return Ok(DriveSyncSummary {
                     mode: SyncMode::SyncError,
@@ -594,7 +604,7 @@ impl DriveSyncClient {
                     merged_shards: 0,
                     merge_report: ShardMergeReport::default(),
                     pushed_remote: false,
-                    note: format!("Reconexion fallida tras drive login ({err}); guardado destructivo bloqueado"),
+                    note: format!("Reconexion fallida tras drive login ({err}); nodos locales preservados, guardado destructivo bloqueado"),
                 });
             }
         };
@@ -612,12 +622,18 @@ impl DriveSyncClient {
         graph: &mut CausalGraph,
         primary_graph_path: &Path,
     ) -> Result<DriveSyncSummary, String> {
-        // Immediately drop remote_synced before re-hydrating so any failure locks destructive writes!
+        // Immediately drop remote_synced before re-hydrating so any failure locks destructive writes,
+        // while ALWAYS preserving/loading local disk nodes for read-only inspection (`estado`)!
         graph.set_remote_synced(false);
         let Some(tx) = transport else {
+            graph.ensure_local_read_only_loaded(
+                primary_graph_path,
+                Some(&self.config.local_shards_dir),
+            );
+            graph.set_remote_synced(false);
             logger::log_error(
                 "cloud_drive",
-                "Reconexion tras drive login sin transporte/token valido -> remote_synced=false (hydrated=false)",
+                "Reconexion tras drive login sin transporte/token valido -> remote_synced=false (nodos locales preservados, hydrated=false)",
             );
             return Ok(DriveSyncSummary {
                 mode: SyncMode::BootSyncIncomplete,
@@ -626,10 +642,20 @@ impl DriveSyncClient {
                 merged_shards: 0,
                 merge_report: ShardMergeReport::default(),
                 pushed_remote: false,
-                note: "Reconexion tras drive login incompleta (sin token valido; guardado local destructivo deshabilitado)".to_string(),
+                note: "Reconexion tras drive login incompleta (sin token valido; nodos locales preservados, guardado local destructivo deshabilitado)".to_string(),
             });
         };
-        self.hydrate_on_boot_via_transport(Some(tx), graph, primary_graph_path)
+        // Clear read_only ONLY during verified re-hydration attempt (`remote_synced` remains false until Step 2 succeeds!)
+        graph.set_read_only(false);
+        let summary = self.hydrate_on_boot_via_transport(Some(tx), graph, primary_graph_path)?;
+        if summary.mode != SyncMode::DriveSynced {
+            graph.ensure_local_read_only_loaded(
+                primary_graph_path,
+                Some(&self.config.local_shards_dir),
+            );
+            graph.set_remote_synced(false);
+        }
+        Ok(summary)
     }
 
     /// Testable & deterministic 3-step boot hydration against any `RemoteDriveTransport` (or `None` if local/unauthed).
@@ -854,6 +880,12 @@ impl DriveSyncClient {
         graph: &mut CausalGraph,
         primary_graph_path: Option<&Path>,
     ) -> Result<DriveSyncSummary, String> {
+        if graph.is_read_only() {
+            return Err(
+                "Read-Only Guard: prohibida sincronizacion o escritura en produccion/Drive desde un CausalGraph en modo solo-lectura (imagina)."
+                    .to_string(),
+            );
+        }
         fs::create_dir_all(&self.config.local_shards_dir).map_err(|e| {
             format!(
                 "No se pudo crear carpeta local de shards '{}': {e}",
@@ -984,6 +1016,18 @@ impl DriveSyncClient {
         local_merged_shards: usize,
         mut merge_report: ShardMergeReport,
     ) -> DriveSyncSummary {
+        if graph.is_read_only() {
+            return DriveSyncSummary {
+                mode: SyncMode::SyncError,
+                node_id: self.config.node_id.clone(),
+                local_shard_path: own_local_path.to_path_buf(),
+                merged_shards: local_merged_shards,
+                merge_report,
+                pushed_remote: false,
+                note: "Read-Only Guard: prohibido push/sync remoto desde CausalGraph en modo solo-lectura."
+                    .to_string(),
+            };
+        }
         let shards_folder_id = match transport.ensure_shards_folder(&self.config.folder_id) {
             Ok(id) => id,
             Err(err) => {
