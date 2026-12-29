@@ -620,7 +620,8 @@ impl DomainAdapter for AstLogicAdapter {
             (
                 "gd",
                 format!(
-                    "# Doto Core.3.6.3-lab Imaginator AST Logic Synthesis\n# Genome: {} | Goal: {}\n\nstatic func synthesized_rule(x: float, y: float, t: float) -> float:\n\treturn {}\n",
+                    "# Doto {} Imaginator AST Logic Synthesis\n# Genome: {} | Goal: {}\n\nstatic func synthesized_rule(x: float, y: float, t: float) -> float:\n\treturn {}\n",
+                    crate::core::DOTO_VERSION,
                     artifact.genome_id,
                     artifact.goal,
                     artifact.expr.to_gdscript_code()
@@ -630,7 +631,8 @@ impl DomainAdapter for AstLogicAdapter {
             (
                 "rs",
                 format!(
-                    "//! Doto Core.3.6.3-lab Imaginator AST Logic Synthesis\n//! Genome: {} | Goal: {}\n\npub fn synthesized_rule(x: f32, y: f32, t: f32) -> f32 {{\n    {}\n}}\n",
+                    "//! Doto {} Imaginator AST Logic Synthesis\n//! Genome: {} | Goal: {}\n\npub fn synthesized_rule(x: f32, y: f32, t: f32) -> f32 {{\n    {}\n}}\n",
+                    crate::core::DOTO_VERSION,
                     artifact.genome_id,
                     artifact.goal,
                     artifact.expr.to_rust_code()

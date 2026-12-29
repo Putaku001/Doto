@@ -49,6 +49,13 @@ pub struct ConceptNode {
     pub measured_evidence: Vec<String>,
     pub success_count: u32,
     pub fail_count: u32,
+    /// Per-node CRDT G-Counter for successes: independent successes on `pc_a` and `pc_b`
+    /// merge to `1 + 1 = 2`, while re-merging the same node stays strictly idempotent.
+    #[serde(default)]
+    pub successes_by_node: BTreeMap<String, u32>,
+    /// Per-node CRDT G-Counter for failures.
+    #[serde(default)]
+    pub failures_by_node: BTreeMap<String, u32>,
     /// Calibrated empirical mastery in `[0.0, 1.0]`.
     pub mastery_score: f32,
     pub source_video: String,
@@ -63,7 +70,8 @@ pub struct ConceptNode {
 }
 
 impl ConceptNode {
-    /// Ensures `origin_node` and `contributors` are always populated (backward compatible with legacy JSONL).
+    /// Ensures `origin_node`, `contributors`, and per-node CRDT counters are populated
+    /// (backward compatible with legacy JSONL lines without `successes_by_node`).
     pub fn normalize_authorship(&mut self) {
         let nid = self.node_id.trim().to_string();
         let orig = self.origin_node.trim().to_string();
@@ -74,7 +82,30 @@ impl ConceptNode {
             self.contributors.insert(self.origin_node.trim().to_string());
         }
         if !nid.is_empty() {
-            self.contributors.insert(nid);
+            self.contributors.insert(nid.clone());
+        }
+        let owner = if !nid.is_empty() {
+            nid
+        } else if !self.origin_node.trim().is_empty() {
+            self.origin_node.trim().to_string()
+        } else {
+            "local".to_string()
+        };
+        let sum_s: u32 = self.successes_by_node.values().copied().sum();
+        if sum_s < self.success_count {
+            let diff = self.success_count - sum_s;
+            let entry = self.successes_by_node.entry(owner.clone()).or_insert(0);
+            *entry = entry.saturating_add(diff);
+        } else if !self.successes_by_node.is_empty() {
+            self.success_count = sum_s;
+        }
+        let sum_f: u32 = self.failures_by_node.values().copied().sum();
+        if sum_f < self.fail_count {
+            let diff = self.fail_count - sum_f;
+            let entry = self.failures_by_node.entry(owner).or_insert(0);
+            *entry = entry.saturating_add(diff);
+        } else if !self.failures_by_node.is_empty() {
+            self.fail_count = sum_f;
         }
     }
 
@@ -138,6 +169,8 @@ impl ConceptNode {
             measured_evidence: Vec::new(),
             success_count: 0,
             fail_count: 0,
+            successes_by_node: BTreeMap::new(),
+            failures_by_node: BTreeMap::new(),
             // Honest v3.5.1+ baseline: 0% until real sensory or environment verification succeeds
             mastery_score: 0.0,
             source_video: source_video.into(),
@@ -217,6 +250,9 @@ pub struct CausalGraph {
     quarantined_files: Vec<PathBuf>,
     /// High-water mark of persisted node count seen on disk or remote shards (feeds No-Clobber Guard).
     last_known_persisted_count: usize,
+    /// Core.3.6.6-lab: Idempotency ledger of recorded practice IDs so a single practice cycle
+    /// can NEVER be double-counted (`6 practices == strictly 6 successes`).
+    recorded_practice_ids: BTreeSet<String>,
 }
 
 impl CausalGraph {
@@ -389,6 +425,7 @@ impl CausalGraph {
         self.nodes.clear();
         self.subtopic_trends.clear();
         self.topic_trends.clear();
+        self.recorded_practice_ids.clear();
         self.last_known_persisted_count = 0;
     }
 
@@ -432,25 +469,65 @@ impl CausalGraph {
                 continue;
             }
 
-            let mut actions = Vec::new();
-            if let Some(ref act) = ev.detected_action {
-                actions.push(act.clone());
-            }
-            for tok in &ev.ocr_tokens {
-                if actions.len() < 4 && !actions.iter().any(|a| a.eq_ignore_ascii_case(tok)) {
-                    actions.push(tok.clone());
-                }
-            }
-            if actions.is_empty() {
-                actions.push(format!("observe_state_change(diff={:.2})", ev.visual_diff));
-            }
+            let is_web_source = ev.visual_diff <= 0.0001
+                && (ev
+                    .detected_action
+                    .as_deref()
+                    .map(|a| {
+                        let lo = a.to_ascii_lowercase();
+                        lo.starts_with("web")
+                            || lo.starts_with("http")
+                            || lo.starts_with("wiki")
+                            || lo.starts_with("docs:")
+                            || lo.starts_with("ddg:")
+                            || lo.starts_with("manual:")
+                            || lo.starts_with("article:")
+                    })
+                    .unwrap_or(false)
+                    || source_video.starts_with("real://")
+                    || source_video.starts_with("http"));
 
-            let precondition = format!(
-                "context={}::{}@t={}ms",
-                normalize_key(topic),
-                normalize_key(subtopic),
-                ev.timestamp_ms
-            );
+            let (precondition, actions, effective_source) = if is_web_source {
+                // Core.3.6.6-lab: Canonicalize web-source hypotheses per `(topic, subtopic)` so
+                // switching web URL/provider merges into the canonical hypothesis instead of
+                // spawning orphan nodes that dilute/freeze mastery at 76.11%.
+                let canonical_pre = format!(
+                    "context={}::{}",
+                    normalize_key(topic),
+                    normalize_key(subtopic)
+                );
+                let canonical_act = vec![format!(
+                    "estudiar_y_practicar::{}",
+                    normalize_key(subtopic)
+                )];
+                let web_src = ev
+                    .detected_action
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| source_video.to_string());
+                (canonical_pre, canonical_act, web_src)
+            } else {
+                let mut actions = Vec::new();
+                if let Some(ref act) = ev.detected_action {
+                    actions.push(act.clone());
+                }
+                for tok in &ev.ocr_tokens {
+                    if actions.len() < 4 && !actions.iter().any(|a| a.eq_ignore_ascii_case(tok)) {
+                        actions.push(tok.clone());
+                    }
+                }
+                if actions.is_empty() {
+                    actions.push(format!("observe_state_change(diff={:.2})", ev.visual_diff));
+                }
+                let precondition = format!(
+                    "context={}::{}@t={}ms",
+                    normalize_key(topic),
+                    normalize_key(subtopic),
+                    ev.timestamp_ms
+                );
+                (precondition, actions, source_video.to_string())
+            };
+
             let expected_outcome = if let Some(ref phrase) = ev.audio_phrase {
                 format!(
                     "verificar: {} (visual_diff>={:.2})",
@@ -471,19 +548,95 @@ impl CausalGraph {
                 precondition,
                 actions,
                 expected_outcome,
-                source_video,
+                effective_source.clone(),
                 node_id,
             );
-            concept.measured_evidence.push(format!(
-                "sensory@t={}ms diff={:.3} conf={:.2}",
-                ev.timestamp_ms, ev.visual_diff, ev.confidence
-            ));
+            if is_web_source {
+                let terms = ev
+                    .ocr_tokens
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",");
+                concept.measured_evidence.push(format!(
+                    "source_web={} | terms=[{}]",
+                    truncate_str(&effective_source, 90),
+                    terms
+                ));
+            } else {
+                concept.measured_evidence.push(format!(
+                    "sensory@t={}ms diff={:.3} conf={:.2}",
+                    ev.timestamp_ms, ev.visual_diff, ev.confidence
+                ));
+            }
             let id = self.upsert_concept(concept);
             if !created_ids.contains(&id) {
                 created_ids.push(id);
             }
         }
         created_ids
+    }
+
+    /// Idempotent 1:1 practice outcome recorder (`Core.3.6.6-lab`):
+    /// If `practice_id` was already recorded in this graph, returns a stable no-op without
+    /// duplicating `success_count` or `fail_count`.
+    pub fn record_practice_outcome_with_id(
+        &mut self,
+        practice_id: &str,
+        concept_id: &str,
+        succeeded: bool,
+        measured_evidence: impl Into<String>,
+        correction_note: Option<&str>,
+    ) -> Result<PracticeUpdate, String> {
+        self.record_practice_outcome_for_node(
+            practice_id,
+            concept_id,
+            None,
+            succeeded,
+            measured_evidence,
+            correction_note,
+        )
+    }
+
+    /// Idempotent 1:1 practice outcome recorder attributing the per-node CRDT G-Counter strictly
+    /// to `actor_node_id` (when provided) so practicing a concept originally pulled from a peer PC
+    /// credits the local PC's counter and merges cleanly without losing distributed practices.
+    pub fn record_practice_outcome_for_node(
+        &mut self,
+        practice_id: &str,
+        concept_id: &str,
+        actor_node_id: Option<&str>,
+        succeeded: bool,
+        measured_evidence: impl Into<String>,
+        correction_note: Option<&str>,
+    ) -> Result<PracticeUpdate, String> {
+        let pid = practice_id.trim();
+        if !pid.is_empty() && self.recorded_practice_ids.contains(pid) {
+            let Some(node) = self.nodes.get(concept_id) else {
+                return Err(format!("ConceptNode '{concept_id}' no existe en CausalGraph"));
+            };
+            return Ok(PracticeUpdate {
+                concept_id: concept_id.to_string(),
+                topic: node.topic.clone(),
+                subtopic: node.subtopic.clone(),
+                before_score: node.mastery_score,
+                after_score: node.mastery_score,
+                trend: MasteryTrend::Stable,
+                needs_refocus: false,
+            });
+        }
+        let res = self.record_practice_outcome_inner(
+            concept_id,
+            actor_node_id,
+            succeeded,
+            measured_evidence,
+            correction_note,
+        )?;
+        if !pid.is_empty() {
+            self.recorded_practice_ids.insert(pid.to_string());
+        }
+        Ok(res)
     }
 
     /// Updates `mastery_score` from real practice / verification outcomes:
@@ -496,6 +649,23 @@ impl CausalGraph {
         measured_evidence: impl Into<String>,
         correction_note: Option<&str>,
     ) -> Result<PracticeUpdate, String> {
+        self.record_practice_outcome_inner(
+            concept_id,
+            None,
+            succeeded,
+            measured_evidence,
+            correction_note,
+        )
+    }
+
+    fn record_practice_outcome_inner(
+        &mut self,
+        concept_id: &str,
+        actor_node_id: Option<&str>,
+        succeeded: bool,
+        measured_evidence: impl Into<String>,
+        correction_note: Option<&str>,
+    ) -> Result<PracticeUpdate, String> {
         let Some(node) = self.nodes.get(concept_id) else {
             return Err(format!("ConceptNode '{concept_id}' no existe en CausalGraph"));
         };
@@ -504,16 +674,37 @@ impl CausalGraph {
         let subtopic_name = node.subtopic.clone();
 
         let node_mut = self.nodes.get_mut(concept_id).unwrap();
+        node_mut.normalize_authorship();
         let before = node_mut.mastery_score;
+        let actor = actor_node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if !node_mut.node_id.trim().is_empty() {
+                    node_mut.node_id.trim().to_string()
+                } else if !node_mut.origin_node.trim().is_empty() {
+                    node_mut.origin_node.trim().to_string()
+                } else {
+                    "local".to_string()
+                }
+            });
+        if actor != "local" {
+            node_mut.contributors.insert(actor.clone());
+        }
 
         if succeeded {
-            node_mut.success_count = node_mut.success_count.saturating_add(1);
+            let entry = node_mut.successes_by_node.entry(actor).or_insert(0);
+            *entry = entry.saturating_add(1);
+            node_mut.success_count = node_mut.successes_by_node.values().copied().sum();
             // Smooth asymptotic increase + calibrated Bayesian evidence ratio
             let step_gain = ((1.0 - before) * 0.28).max(0.08);
             let bayesian = compute_empirical_mastery(node_mut.success_count, node_mut.fail_count);
             node_mut.mastery_score = (before + step_gain).max(bayesian * 0.85).clamp(0.0, 1.0);
         } else {
-            node_mut.fail_count = node_mut.fail_count.saturating_add(1);
+            let entry = node_mut.failures_by_node.entry(actor).or_insert(0);
+            *entry = entry.saturating_add(1);
+            node_mut.fail_count = node_mut.failures_by_node.values().copied().sum();
             // Controlled downward penalty on a real failed practice (never abruptly wipes to 0.0 on 1 fail)
             let penalty = (before * 0.30).clamp(0.05, 0.22);
             node_mut.mastery_score = (before - penalty).clamp(0.0, 0.90);
@@ -542,6 +733,12 @@ impl CausalGraph {
             MasteryTrend::Stable
         };
 
+        // Core.3.6.5-lab: keep parent/seed concept for the same `(topic, subtopic)` synchronized
+        // with verified hypothesis mastery so it never stays stuck at 0% while hypotheses reach 89%+.
+        if succeeded {
+            self.sync_subtopic_parent_mastery(&topic_name, &subtopic_name, after, &evidence_str);
+        }
+
         self.subtopic_trends.insert(
             (normalize_key(&topic_name), normalize_key(&subtopic_name)),
             trend,
@@ -568,60 +765,112 @@ impl CausalGraph {
         })
     }
 
-    /// Exact average mastery percentage (`0.0..=100.0`) of one `(topic, subtopic)`.
-    pub fn subtopic_mastery_pct(&self, topic: &str, subtopic: &str) -> f32 {
+    /// Synchronizes lagging initial/parent seed concepts (`estado_inicial::*` / `seed://causal_init`)
+    /// inside `(topic, subtopic)` with the verified mastery achieved by their child hypothesis.
+    /// Core.3.6.6-lab: NEVER increments `success_count` on the seed parent so practice accounting
+    /// stays strictly 1:1 (6 practices = 6 successes, never 12!).
+    pub fn sync_subtopic_parent_mastery(
+        &mut self,
+        topic: &str,
+        subtopic: &str,
+        verified_score: f32,
+        evidence: &str,
+    ) {
         let tk = normalize_key(topic);
         let sk = normalize_key(subtopic);
-        let mut sum = 0.0f32;
-        let mut count = 0usize;
-        for n in self.nodes.values() {
-            if normalize_key(&n.topic) == tk && normalize_key(&n.subtopic) == sk {
-                sum += n.mastery_score.clamp(0.0, 1.0);
-                count += 1;
+        let target_score = verified_score.clamp(0.0, 1.0);
+        let now = Utc::now().to_rfc3339();
+        for node in self.nodes.values_mut() {
+            if normalize_key(&node.topic) != tk || normalize_key(&node.subtopic) != sk {
+                continue;
             }
-        }
-        if count == 0 {
-            0.0
-        } else {
-            ((sum / count as f32) * 100.0).clamp(0.0, 100.0)
+            let is_seed_parent = node.source_video == "seed://causal_init"
+                || node.precondition.starts_with("estado_inicial::");
+            if is_seed_parent && node.mastery_score + 0.001 < target_score {
+                node.mastery_score = target_score;
+                if node.measured_evidence.len() >= 24 {
+                    node.measured_evidence.remove(0);
+                }
+                node.measured_evidence
+                    .push(format!("[SYNC] hipotesis verificada: {evidence}"));
+                node.updated_at = now.clone();
+            }
         }
     }
 
-    /// Exact weighted average mastery percentage (`0.0..=100.0`) across all subtopics of `topic`.
-    /// Each subtopic contributes weighted by its concept count (`max(1)`), matching live learning scope.
+    /// Selects the lowest-mastery concept strictly inside `(topic, subtopic)`.
+    /// Prefers real (non-seed) hypotheses when any exist so new/lagging hypotheses always get
+    /// practiced and never freeze the subtopic average.
+    pub fn select_concept_for_subtopic(&self, topic: &str, subtopic: &str) -> Option<&ConceptNode> {
+        let tk = normalize_key(topic);
+        let sk = normalize_key(subtopic);
+        let matching: Vec<&ConceptNode> = self
+            .nodes
+            .values()
+            .filter(|n| normalize_key(&n.topic) == tk && normalize_key(&n.subtopic) == sk)
+            .collect();
+        let non_seed: Vec<&ConceptNode> = matching
+            .iter()
+            .copied()
+            .filter(|n| {
+                !(n.source_video == "seed://causal_init"
+                    || n.precondition.starts_with("estado_inicial::"))
+            })
+            .collect();
+        let pool = if !non_seed.is_empty() {
+            non_seed
+        } else {
+            matching
+        };
+        pool.into_iter().min_by(|a, b| {
+            a.mastery_score
+                .partial_cmp(&b.mastery_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        })
+    }
+
+    /// Exact trial-weighted mastery percentage (`0.0..=100.0`) of one `(topic, subtopic)`.
+    /// Core.3.6.6-lab: weights practiced hypotheses by their empirical trial count (`success+fail`)
+    /// so adding or switching a web source NEVER dilutes or freezes mastery at an artificial ceiling.
+    pub fn subtopic_mastery_pct(&self, topic: &str, subtopic: &str) -> f32 {
+        let tk = normalize_key(topic);
+        let sk = normalize_key(subtopic);
+        let sub_nodes: Vec<&ConceptNode> = self
+            .nodes
+            .values()
+            .filter(|n| normalize_key(&n.topic) == tk && normalize_key(&n.subtopic) == sk)
+            .collect();
+        (compute_subtopic_mastery_ratio(&sub_nodes) * 100.0).clamp(0.0, 100.0)
+    }
+
+    /// Exact average mastery percentage (`0.0..=100.0`) across all subtopics of `topic`.
     pub fn topic_mastery_pct(&self, topic: &str) -> f32 {
         let tk = normalize_key(topic);
-        let mut by_sub: BTreeMap<String, (f32, usize)> = BTreeMap::new();
+        let mut by_sub: BTreeMap<String, Vec<&ConceptNode>> = BTreeMap::new();
         for n in self.nodes.values() {
             if normalize_key(&n.topic) == tk {
-                let entry = by_sub.entry(normalize_key(&n.subtopic)).or_insert((0.0, 0));
-                entry.0 += n.mastery_score.clamp(0.0, 1.0);
-                entry.1 += 1;
+                by_sub
+                    .entry(normalize_key(&n.subtopic))
+                    .or_default()
+                    .push(n);
             }
         }
         if by_sub.is_empty() {
             return 0.0;
         }
-        let mut weighted_sum = 0.0f32;
-        let mut total_weight = 0.0f32;
-        for (sum, cnt) in by_sub.values() {
-            let sub_avg = *sum / (*cnt as f32);
-            let weight = (*cnt as f32).max(1.0);
-            weighted_sum += sub_avg * weight;
-            total_weight += weight;
-        }
-        if total_weight <= 0.0 {
-            0.0
-        } else {
-            ((weighted_sum / total_weight) * 100.0).clamp(0.0, 100.0)
-        }
+        let sum: f32 = by_sub
+            .values()
+            .map(|nodes| compute_subtopic_mastery_ratio(nodes))
+            .sum();
+        ((sum / by_sub.len() as f32) * 100.0).clamp(0.0, 100.0)
     }
 
     /// Builds a complete structured snapshot of a topic and all its subtopics for the live dashboard.
     pub fn topic_progress(&self, topic: &str) -> TopicProgress {
         let tk = normalize_key(topic);
         let mut display_topic = topic.to_string();
-        let mut grouped: BTreeMap<String, (String, f32, usize, u32, u32)> = BTreeMap::new();
+        let mut grouped: BTreeMap<String, (String, Vec<&ConceptNode>, u32, u32)> = BTreeMap::new();
 
         for n in self.nodes.values() {
             if normalize_key(&n.topic) == tk {
@@ -629,21 +878,17 @@ impl CausalGraph {
                 let sk = normalize_key(&n.subtopic);
                 let e = grouped
                     .entry(sk)
-                    .or_insert_with(|| (n.subtopic.clone(), 0.0, 0, 0, 0));
-                e.1 += n.mastery_score.clamp(0.0, 1.0);
-                e.2 += 1;
-                e.3 = e.3.saturating_add(n.success_count);
-                e.4 = e.4.saturating_add(n.fail_count);
+                    .or_insert_with(|| (n.subtopic.clone(), Vec::new(), 0, 0));
+                e.1.push(n);
+                e.2 = e.2.saturating_add(n.success_count);
+                e.3 = e.3.saturating_add(n.fail_count);
             }
         }
 
         let mut subtopics = Vec::with_capacity(grouped.len());
-        for (sk, (label, sum, cnt, succ, fail)) in grouped {
-            let pct = if cnt == 0 {
-                0.0
-            } else {
-                ((sum / cnt as f32) * 100.0).clamp(0.0, 100.0)
-            };
+        for (sk, (label, nodes, succ, fail)) in grouped {
+            let cnt = nodes.len();
+            let pct = (compute_subtopic_mastery_ratio(&nodes) * 100.0).clamp(0.0, 100.0);
             let trend = self
                 .subtopic_trends
                 .get(&(tk.clone(), sk))
@@ -952,38 +1197,85 @@ fn merge_concept_in_place(
     }
     target.measured_evidence = merged_ev;
 
-    // Take max counters (CRDT grow-only counters per concept) so merging in any order is commutative & idempotent
-    let incoming_practiced = incoming.success_count > 0 || incoming.fail_count > 0;
+    // Merge per-node CRDT G-Counters component-wise by `max` so independent PCs sum cleanly
+    // (`pc_a: 1` + `pc_b: 1` => `2`) while re-merging the same shard remains commutative & idempotent!
+    let mut inc_norm = incoming.clone();
+    inc_norm.normalize_authorship();
+    let prev_max_single_s = target.success_count.max(inc_norm.success_count);
+    let incoming_practiced = inc_norm.success_count > 0 || inc_norm.fail_count > 0;
     let target_practiced = target.success_count > 0 || target.fail_count > 0;
-    target.success_count = target.success_count.max(incoming.success_count);
-    target.fail_count = target.fail_count.max(incoming.fail_count);
+
+    for (nid, &cnt) in &inc_norm.successes_by_node {
+        let entry = target.successes_by_node.entry(nid.clone()).or_insert(0);
+        *entry = (*entry).max(cnt);
+    }
+    for (nid, &cnt) in &inc_norm.failures_by_node {
+        let entry = target.failures_by_node.entry(nid.clone()).or_insert(0);
+        *entry = (*entry).max(cnt);
+    }
+    target.success_count = target.successes_by_node.values().copied().sum();
+    target.fail_count = target.failures_by_node.values().copied().sum();
 
     // STRICT v3.5.3 RULE: Repeating an unpracticed observation (success_count=0, fail_count=0,
     // mastery_score=0.0) MUST NEVER reset or reduce a previously verified `mastery_score`!
     if incoming_practiced {
-        if !target_practiced || incoming.updated_at > target.updated_at {
-            target.updated_at = incoming.updated_at.clone();
-            target.mastery_score = incoming.mastery_score.clamp(0.0, 1.0);
-            if !incoming.expected_outcome.is_empty() {
-                target.expected_outcome = incoming.expected_outcome.clone();
+        if !target_practiced || inc_norm.updated_at > target.updated_at {
+            target.updated_at = inc_norm.updated_at.clone();
+            target.mastery_score = inc_norm.mastery_score.clamp(0.0, 1.0);
+            if !inc_norm.expected_outcome.is_empty() {
+                target.expected_outcome = inc_norm.expected_outcome.clone();
             }
-            if !incoming.source_video.is_empty() {
-                target.source_video = incoming.source_video.clone();
+            if !inc_norm.source_video.is_empty() {
+                target.source_video = inc_norm.source_video.clone();
             }
-        } else if incoming.updated_at == target.updated_at {
-            target.mastery_score = target.mastery_score.max(incoming.mastery_score).clamp(0.0, 1.0);
+        } else if inc_norm.updated_at == target.updated_at {
+            target.mastery_score = target.mastery_score.max(inc_norm.mastery_score).clamp(0.0, 1.0);
         }
-    } else if !target_practiced && incoming.updated_at > target.updated_at {
+        // When independent PCs contribute distinct verified successes, never lose combined mastery!
+        if target.success_count > prev_max_single_s {
+            let combined_emp = compute_empirical_mastery(target.success_count, target.fail_count);
+            target.mastery_score = target
+                .mastery_score
+                .max(inc_norm.mastery_score)
+                .max(combined_emp)
+                .clamp(0.0, 1.0);
+        }
+    } else if !target_practiced && inc_norm.updated_at > target.updated_at {
         // Both unpracticed: update descriptive metadata without ever lowering mastery_score
-        target.updated_at = incoming.updated_at.clone();
-        target.mastery_score = target.mastery_score.max(incoming.mastery_score).clamp(0.0, 1.0);
-        if !incoming.expected_outcome.is_empty() {
-            target.expected_outcome = incoming.expected_outcome.clone();
+        target.updated_at = inc_norm.updated_at.clone();
+        target.mastery_score = target.mastery_score.max(inc_norm.mastery_score).clamp(0.0, 1.0);
+        if !inc_norm.expected_outcome.is_empty() {
+            target.expected_outcome = inc_norm.expected_outcome.clone();
         }
-        if !incoming.source_video.is_empty() {
-            target.source_video = incoming.source_video.clone();
+        if !inc_norm.source_video.is_empty() {
+            target.source_video = inc_norm.source_video.clone();
         }
     }
+}
+
+fn compute_subtopic_mastery_ratio(nodes: &[&ConceptNode]) -> f32 {
+    if nodes.is_empty() {
+        return 0.0;
+    }
+    let mut weighted_sum = 0.0f32;
+    let mut weight_total = 0.0f32;
+    for n in nodes {
+        let trials = n.success_count.saturating_add(n.fail_count);
+        if trials > 0 {
+            let w = trials as f32;
+            weighted_sum += n.mastery_score.clamp(0.0, 1.0) * w;
+            weight_total += w;
+        }
+    }
+    if weight_total > 0.0 {
+        return (weighted_sum / weight_total).clamp(0.0, 1.0);
+    }
+    let avg = nodes
+        .iter()
+        .map(|n| n.mastery_score.clamp(0.0, 1.0))
+        .sum::<f32>()
+        / nodes.len() as f32;
+    avg.clamp(0.0, 1.0)
 }
 
 fn compute_empirical_mastery(successes: u32, failures: u32) -> f32 {
@@ -1543,5 +1835,289 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_v366_six_successful_practices_count_strictly_six_never_twelve() {
+        let mut graph = CausalGraph::new();
+        let topic = "blender 3d";
+        let subtopic = "topologia";
+
+        // Seed parent exists alongside real hypothesis (exact condition that doubled 6 -> 12 in v3.6.5!)
+        let seed_id = graph.upsert_concept(ConceptNode::new_hypothesis(
+            topic,
+            subtopic,
+            "estado_inicial::topologia",
+            vec!["investigar y verificar topologia".into()],
+            "evidencia medible de dominio en topologia",
+            "seed://causal_init",
+            "pc_art",
+        ));
+        let hyp_id = graph.upsert_concept(ConceptNode::new_hypothesis(
+            topic,
+            subtopic,
+            "context=blender 3d::topologia",
+            vec!["estudiar_y_practicar::topologia".into()],
+            "quads limpios",
+            "https://docs.blender.org/manual/modeling/meshes",
+            "pc_art",
+        ));
+
+        for i in 1..=6 {
+            let pid = format!("practice:{topic}:{subtopic}:{i}");
+            graph
+                .record_practice_outcome_with_id(&pid, &hyp_id, true, format!("loop_cut #{i}"), None)
+                .unwrap();
+            // Re-submitting the SAME practice_id must be strictly idempotent (+0 duplicate counts!)
+            graph
+                .record_practice_outcome_with_id(&pid, &hyp_id, true, format!("loop_cut #{i}"), None)
+                .unwrap();
+        }
+
+        let progress = graph.topic_progress(topic);
+        let total_successes: u32 = progress.subtopics.iter().map(|s| s.successes).sum();
+        assert_eq!(
+            total_successes, 6,
+            "6 practicas exitosas deben contar estrictamente 6 aciertos (nunca 12), obtuvo {total_successes}"
+        );
+        assert_eq!(graph.nodes.get(&hyp_id).unwrap().success_count, 6);
+        assert_eq!(
+            graph.nodes.get(&seed_id).unwrap().success_count,
+            0,
+            "El nodo semilla padre sincronizado no debe sumar aciertos duplicados"
+        );
+        // Mastery of seed parent STILL synchronizes cleanly!
+        assert!(graph.nodes.get(&seed_id).unwrap().mastery_score > 0.80);
+    }
+
+    #[test]
+    fn regression_v366_web_source_change_and_twenty_verifications_progress_monotonically_past_76_11() {
+        let mut graph = CausalGraph::new();
+        let topic = "blender 3d";
+        let subtopic = "topologia";
+
+        graph.upsert_concept(ConceptNode::new_hypothesis(
+            topic,
+            subtopic,
+            "estado_inicial::topologia",
+            vec!["investigar y verificar topologia".into()],
+            "evidencia medible",
+            "seed://causal_init",
+            "pc_art",
+        ));
+
+        // 1. Observe web source A (Wikipedia) and verify it cleanly
+        let ev_a = vec![SensoryEvent {
+            timestamp_ms: 0,
+            visual_diff: 0.0,
+            silhouette_bbox: None,
+            motion_vector: [0.0, 0.0],
+            ocr_tokens: vec!["topology".into(), "quads".into(), "edge".into()],
+            detected_action: Some("wikipedia:https://en.wikipedia.org/wiki/Polygon_mesh".into()),
+            audio_phrase: Some("Polygon mesh quad topology basics".into()),
+            confidence: 0.60,
+        }];
+        let ids_a = graph.extract_hypotheses_from_events(
+            topic,
+            subtopic,
+            "real://blender 3d/topologia",
+            "pc_art",
+            &ev_a,
+        );
+        assert_eq!(ids_a.len(), 1);
+        for i in 1..=3 {
+            graph
+                .record_practice_outcome_with_id(
+                    &format!("src_a:{i}"),
+                    &ids_a[0],
+                    true,
+                    "subdivision real A",
+                    None,
+                )
+                .unwrap();
+        }
+        let after_a = graph.subtopic_mastery_pct(topic, subtopic);
+        assert!(after_a > 50.0, "Dominio tras fuente A={after_a:.2}%");
+
+        // 2. Switch web source to B (Blender Docs) and verify 20 additional times!
+        let ev_b = vec![SensoryEvent {
+            timestamp_ms: 0,
+            visual_diff: 0.0,
+            silhouette_bbox: None,
+            motion_vector: [0.0, 0.0],
+            ocr_tokens: vec!["subsurf".into(), "loop_cut".into(), "retopology".into()],
+            detected_action: Some("docs:https://docs.blender.org/manual/modeling/meshes/editing".into()),
+            audio_phrase: Some("Blender edge loops and subdivision surface workflow".into()),
+            confidence: 0.60,
+        }];
+        let ids_b = graph.extract_hypotheses_from_events(
+            topic,
+            subtopic,
+            "real://blender 3d/topologia",
+            "pc_art",
+            &ev_b,
+        );
+        assert_eq!(
+            ids_b[0], ids_a[0],
+            "Cambiar de fuente web debe reutilizar la hipotesis canonica en vez de crear nodos huerfanos"
+        );
+
+        let mut prev_pct = graph.subtopic_mastery_pct(topic, subtopic);
+        for i in 1..=20 {
+            // Also simulate rotating web provider on every cycle
+            let ev_rot = vec![SensoryEvent {
+                timestamp_ms: 0,
+                visual_diff: 0.0,
+                silhouette_bbox: None,
+                motion_vector: [0.0, 0.0],
+                ocr_tokens: vec![format!("term_{i}"), "quads".into()],
+                detected_action: Some(format!("web:https://provider-{i}.example/mesh-topology")),
+                audio_phrase: Some(format!("Mesh topology lesson #{i}")),
+                confidence: 0.60,
+            }];
+            let ids_rot = graph.extract_hypotheses_from_events(
+                topic,
+                subtopic,
+                "real://blender 3d/topologia",
+                "pc_art",
+                &ev_rot,
+            );
+            graph
+                .record_practice_outcome_with_id(
+                    &format!("src_b:{i}"),
+                    &ids_rot[0],
+                    true,
+                    format!("verificacion real #{i}"),
+                    None,
+                )
+                .unwrap();
+            let cur_pct = graph.subtopic_mastery_pct(topic, subtopic);
+            assert!(
+                cur_pct >= prev_pct - 0.01,
+                "El dominio nunca debe retroceder ni congelarse al cambiar de fuente web ({prev_pct:.2}% -> {cur_pct:.2}%)"
+            );
+            prev_pct = cur_pct;
+        }
+
+        // Must climb cleanly past 76.11% all the way to >= 99.0% (100%)
+        assert!(
+            prev_pct >= 99.0,
+            "Tras 20 verificaciones exitosas adicionales debe acercarse a 100%, no congelarse en 76.11% (obtuvo {prev_pct:.2}%)"
+        );
+
+        // 3. Even if an older shard already had a legacy orphan node at 28.33% (`1` trial) while
+        //    the main node gets 20+ additional verifications, weighted mastery STILL climbs past 95%!
+        let legacy_orphan = graph.upsert_concept(ConceptNode::new_hypothesis(
+            topic,
+            subtopic,
+            "legacy_url_v365::orphan",
+            vec!["old_web_url".into()],
+            "legacy",
+            "https://legacy.example/old",
+            "pc_art",
+        ));
+        graph
+            .record_practice_outcome(&legacy_orphan, true, "legacy 1 trial", None)
+            .unwrap();
+        let with_legacy = graph.subtopic_mastery_pct(topic, subtopic);
+        assert!(
+            with_legacy > 95.0,
+            "Un nodo legado de 1 ensayo no debe congelar el subtema en 76.11% (obtuvo {with_legacy:.2}%)"
+        );
+    }
+
+    #[test]
+    fn regression_v366_multi_pc_independent_successes_sum_to_two_and_remerge_stays_idempotent() {
+        let mut pc_a = CausalGraph::new();
+        let id_a = pc_a.upsert_concept(ConceptNode::new_hypothesis(
+            "blender 3d",
+            "topologia",
+            "context=blender 3d::topologia",
+            vec!["estudiar_y_practicar::topologia".into()],
+            "quads limpios",
+            "https://docs.blender.org/manual",
+            "pc_a",
+        ));
+        pc_a.record_practice_outcome(&id_a, true, "exito independiente pc_a", None)
+            .unwrap();
+        assert_eq!(pc_a.nodes.get(&id_a).unwrap().success_count, 1);
+
+        let mut pc_b = CausalGraph::new();
+        let id_b = pc_b.upsert_concept(ConceptNode::new_hypothesis(
+            "blender 3d",
+            "topologia",
+            "context=blender 3d::topologia",
+            vec!["estudiar_y_practicar::topologia".into()],
+            "quads limpios",
+            "https://docs.blender.org/manual",
+            "pc_b",
+        ));
+        assert_eq!(id_a, id_b);
+        pc_b.record_practice_outcome(&id_b, true, "exito independiente pc_b", None)
+            .unwrap();
+        assert_eq!(pc_b.nodes.get(&id_b).unwrap().success_count, 1);
+
+        let shard_a = pc_a.to_jsonl(Some("pc_a"));
+        let shard_b = pc_b.to_jsonl(Some("pc_b"));
+
+        // Merge pc_b into pc_a -> MUST sum both independent successes to 2 (NOT 1!)
+        pc_a.merge_jsonl_str_for_node(&shard_b, Some("pc_a"));
+        assert_eq!(
+            pc_a.nodes.get(&id_a).unwrap().success_count,
+            2,
+            "Fusionar 1 exito independiente de pc_a + 1 de pc_b debe contabilizar 2 de 2"
+        );
+        assert_eq!(
+            pc_a.topic_progress("blender 3d").subtopics[0].successes,
+            2
+        );
+
+        // Commutativity: merge pc_a into pc_b -> ALSO strictly 2
+        pc_b.merge_jsonl_str_for_node(&shard_a, Some("pc_b"));
+        assert_eq!(pc_b.nodes.get(&id_b).unwrap().success_count, 2);
+
+        // Idempotency: re-merging pc_b into pc_a multiple times MUST stay strictly 2 (never 3 or 4!)
+        pc_a.merge_jsonl_str_for_node(&shard_b, Some("pc_a"));
+        pc_a.merge_jsonl_str_for_node(&shard_a, Some("pc_a"));
+        assert_eq!(pc_a.nodes.get(&id_a).unwrap().success_count, 2);
+    }
+
+    #[test]
+    fn regression_audit_peer_pulled_concept_practiced_by_pc_a_credits_pc_a_and_sums_on_sync() {
+        // pc_b creates & succeeds once on a concept
+        let mut pc_b = CausalGraph::new();
+        let cid = pc_b.upsert_concept(ConceptNode::new_hypothesis(
+            "blender 3d",
+            "cabello",
+            "context=blender 3d::cabello",
+            vec!["estudiar_y_practicar::cabello".into()],
+            "mechones con volumen",
+            "https://docs.blender.org",
+            "pc_b",
+        ));
+        pc_b.record_practice_outcome_for_node("b_1", &cid, Some("pc_b"), true, "ok b1", None)
+            .unwrap();
+        let shard_b_v1 = pc_b.to_jsonl(Some("pc_b"));
+
+        // pc_a starts empty, pulls pc_b's shard first, then locally practices the pulled concept once
+        let mut pc_a = CausalGraph::new();
+        pc_a.merge_jsonl_str_for_node(&shard_b_v1, Some("pc_a"));
+        pc_a.record_practice_outcome_for_node("a_1", &cid, Some("pc_a"), true, "ok a1", None)
+            .unwrap();
+        assert_eq!(pc_a.nodes.get(&cid).unwrap().success_count, 2);
+        assert!(pc_a.nodes.get(&cid).unwrap().contributors.contains("pc_a"));
+        assert!(pc_a.nodes.get(&cid).unwrap().contributors.contains("pc_b"));
+
+        // Meanwhile pc_b independently succeeds a 2nd time
+        pc_b.record_practice_outcome_for_node("b_2", &cid, Some("pc_b"), true, "ok b2", None)
+            .unwrap();
+        let shard_b_v2 = pc_b.to_jsonl(Some("pc_b"));
+        let shard_a_v1 = pc_a.to_jsonl(Some("pc_a"));
+
+        // Sync both ways -> MUST sum cleanly to 3 (pc_b: 2 + pc_a: 1), NOT 2!
+        pc_a.merge_jsonl_str_for_node(&shard_b_v2, Some("pc_a"));
+        pc_b.merge_jsonl_str_for_node(&shard_a_v1, Some("pc_b"));
+        assert_eq!(pc_a.nodes.get(&cid).unwrap().success_count, 3);
+        assert_eq!(pc_b.nodes.get(&cid).unwrap().success_count, 3);
     }
 }

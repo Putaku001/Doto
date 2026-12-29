@@ -1,4 +1,4 @@
-//! **Doto Core.3.6.3-lab — Universal Imaginator (`src/core/imaginator/`)**
+//! **Doto Core.3.9.6-lab — Universal Imaginator (`src/core/imaginator/`)**
 //!
 //! 100% pure-Rust, 0% LLM, 0% Python creative synthesis & recombination engine:
 //! - Directed Acyclic Graph genomes (`ConceptGenome`) with deterministic `ChaCha8Rng` mutation/crossover
@@ -1507,5 +1507,40 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn regression_v365_exported_obj_header_contains_exact_doto_version() {
+        let dir = unique_lab_dir("obj_ver_v365");
+        let lab_root = dir.join("knowledge_lab");
+        let cfg = ImaginatorConfig {
+            seed: 42,
+            generations: 3,
+            population_size: 10,
+            mcts_iterations: 6,
+            max_threads: 1,
+            budget_ms: None,
+            use_saved_macros: false,
+            lab_root,
+            node_id: "lab_obj_ver".to_string(),
+            export_best: true,
+        };
+
+        let res = ImaginatorEngine::new(cfg)
+            .unwrap()
+            .imagine(&Sdf3dAdapter::default(), &CausalGraph::new(), "busto organico")
+            .unwrap();
+        let obj_path = res.exported_artifact.expect("Debe exportar archivo .obj");
+        let obj_text = fs::read_to_string(&obj_path).unwrap();
+        let first_line = obj_text.lines().next().unwrap_or("");
+        assert_eq!(crate::core::DOTO_VERSION, "Core.3.9.7-lab");
+        assert!(
+            first_line.contains(crate::core::DOTO_VERSION),
+            "Cabecera .obj debe contener exactamente '{}' (obtuvo: '{}')",
+            crate::core::DOTO_VERSION,
+            first_line
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

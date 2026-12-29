@@ -174,7 +174,7 @@ pub fn discover_models_in_dir(
 }
 
 pub fn discover_blender() -> Option<PathBuf> {
-    for var in ["DOTO_BLENDER_PATH", "DOTO_BLENDER"] {
+    for var in ["BLENDER_PATH", "DOTO_BLENDER_PATH", "DOTO_BLENDER"] {
         if let Some(val) = env::var_os(var) {
             let p = PathBuf::from(val);
             if p.is_file() {
@@ -183,12 +183,38 @@ pub fn discover_blender() -> Option<PathBuf> {
         }
     }
 
+    if let Some(from_dotenv) = discover_blender_in_dotenv(Path::new(".env")) {
+        return Some(from_dotenv);
+    }
+
     let foundation = Path::new(r"C:\Program Files\Blender Foundation");
     if let Some(found) = discover_blender_in_root(foundation) {
         return Some(found);
     }
 
     find_in_path("blender.exe").or_else(|| find_in_path("blender"))
+}
+
+pub fn discover_blender_in_dotenv(env_file: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(env_file).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if matches!(key, "BLENDER_PATH" | "DOTO_BLENDER_PATH" | "DOTO_BLENDER") {
+            let cleaned = v.trim().trim_matches('"').trim_matches('\'');
+            let p = PathBuf::from(cleaned);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 pub fn discover_blender_in_root(root: &Path) -> Option<PathBuf> {

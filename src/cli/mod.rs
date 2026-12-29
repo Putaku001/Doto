@@ -17,6 +17,13 @@ use crate::core::imaginator::{
 use crate::core::logger;
 use crate::core::mind::causal_graph::{ShardMergeReport, DEFAULT_CAUSAL_GRAPH_PATH};
 use crate::core::mind::CausalGraph;
+use crate::core::motor_3d::{
+    BlenderAppLauncher, MotorAdapter3D, MotorBackend, MotorPracticeConfig, MotorPracticeReport,
+    RealBlenderLauncher, TripleKillSwitch, ViewportCapturer, Win32MotorBackend,
+    Win32ViewportCapturer,
+};
+use crate::core::senses::gpu_profile::detect_gpu_profile;
+use crate::core::senses::vision_gpu::VisionGpuEngine;
 use crate::core::senses::LiveSenses;
 use crate::core::{registered_branches_summary, ToolAdapter, CORE_VERSION};
 use crate::eyes::capture::pixel_change_ratio;
@@ -36,7 +43,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const HELP_TEXT: &str = r#"Comandos de Doto Core.3.6.3-lab (0% LLM | Sentidos GPU | Mente Causal | Imaginador MCTS+Rayon):
+const HELP_TEXT: &str = r#"Comandos de Doto Core.3.9.7-lab (0% LLM | Sentidos GPU | Mente Causal | Imaginador | Motor 3D | Navegacion UI)
+
+  Navegacion autonoma en Blender con captura real y OCR
+    explora ui "<app>" [--ciclos N] [--objetivo "<estado>"]
+    explora ui "blender" --ciclos 25 --objetivo "sculpt_mode"
+    Objetivos disponibles en Blender
+      sculpt_mode, object_mode, edit_mode, image_editor, uv_editor, shader_editor
+    El grafo se guarda en knowledge_lab/ui_graphs/blender.json.
+    Para detener la exploracion usa Ctrl+C o mueve el raton.
+
+  Control Motor Real 3D en Blender (aislado en knowledge_lab/, raton+teclado Win32 + vision en vivo, 0% LLM):
+    practica 3d "<objetivo>" [--ciclos N] [--semilla S] [--referencia "<frente.png>"] [--referencia-perfil "<perfil.jpg>"]
+      Usa PNG o JPG. Para cada vista sin referencia se genera una silueta canonica.
+        practica 3d "cabeza y mandibula anime" --ciclos 6 --semilla 42
+        practica 3d "cabeza anime" --referencia "mi frente.png" --referencia-perfil "mi perfil.jpg"
+        (Kill-switch: Ctrl+C, esquina (0,0) o mover el raton manualmente)
 
   Imaginador Universal (experimental en knowledge_lab/, solo-lectura sobre knowledge/, 0% LLM):
     imagina 3d "<objetivo>" [--generaciones N] [--semilla S] [--sin-macros|--con-macros]
@@ -111,7 +133,16 @@ impl From<CliParseError> for String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandKind {
     Empty,
-    Imagina { tokens: Vec<String> },
+    Imagina {
+        tokens: Vec<String>,
+    },
+    Practica3d {
+        tokens: Vec<String>,
+    },
+    ExploraUi {
+        app_id: String,
+        goal: Option<String>,
+    },
     Ayuda,
     Setup,
     Estado,
@@ -119,7 +150,9 @@ pub enum CommandKind {
     DriveSync,
     Limpiar,
     Salir,
-    ProductionLine { cleaned_cmd: String },
+    ProductionLine {
+        cleaned_cmd: String,
+    },
 }
 
 /// Single authoritative parsed representation of CLI arguments or interactive REPL input.
@@ -142,6 +175,18 @@ pub struct ParsedCommand {
 impl ParsedCommand {
     pub fn is_imagina(&self) -> bool {
         matches!(self.kind, CommandKind::Imagina { .. })
+    }
+
+    pub fn is_practica_3d(&self) -> bool {
+        matches!(self.kind, CommandKind::Practica3d { .. })
+    }
+
+    pub fn is_explora_ui(&self) -> bool {
+        matches!(self.kind, CommandKind::ExploraUi { .. })
+    }
+
+    pub fn is_isolated_lab_command(&self) -> bool {
+        self.is_imagina() || self.is_practica_3d() || self.is_explora_ui()
     }
 
     pub fn requires_production_hydration(&self) -> bool {
@@ -170,10 +215,11 @@ pub fn parse_effective_command(input: &str) -> Result<ParsedCommand, CliParseErr
 pub fn parse_effective_command_tokens(
     raw_tokens: &[String],
 ) -> Result<ParsedCommand, CliParseError> {
-    let mut effective_tokens = Vec::new();
-    let mut in_imagina = false;
+    let mut effective_tokens: Vec<String> = Vec::new();
+    let mut in_lab_subcmd = false;
     let mut study_only = false;
     let mut max_cycles = None;
+    let mut repeated_cycles = false;
     let mut verbose = false;
     let mut startup_mode = None;
 
@@ -192,9 +238,23 @@ pub fn parse_effective_command_tokens(
                 verbose = true;
                 i += 1;
             }
+            "--referencia" | "--referencia-perfil"
+                if in_lab_subcmd
+                    && effective_tokens
+                        .first()
+                        .is_some_and(|word| normalize_spanish(word) == "practica") =>
+            {
+                // Keep the path next to its flag. A missing value cannot consume
+                // a global option which would otherwise disappear from the queue.
+                effective_tokens.push(tok.to_owned());
+                if let Some(path) = queue.get(i + 1) {
+                    effective_tokens.push(path.clone());
+                }
+                i += 2;
+            }
             "--setup" | "--smoke-v35" | "--smoke-f3" | "--smoke-bridge" | "--smoke-v31"
             | "--smoke-v32" | "--smoke-v321"
-                if effective_tokens.is_empty() || in_imagina =>
+                if effective_tokens.is_empty() || in_lab_subcmd =>
             {
                 if startup_mode.is_some() {
                     return Err(CliParseError {
@@ -213,9 +273,9 @@ pub fn parse_effective_command_tokens(
                         message: format!("Falta un valor entero positivo despues de '{flag}'"),
                     });
                 };
-                match val.parse::<i64>() {
+                match val.parse::<usize>() {
                     Ok(n) if n >= 1 => {
-                        max_cycles = Some(n as usize);
+                        repeated_cycles |= max_cycles.replace(n).is_some();
                         i += 2;
                     }
                     _ => {
@@ -228,7 +288,7 @@ pub fn parse_effective_command_tokens(
                     }
                 }
             }
-            "--once" | "-c" if !in_imagina => {
+            "--once" | "-c" if !in_lab_subcmd => {
                 let flag = tok.to_string();
                 let Some(inner) = queue.get(i + 1).cloned() else {
                     return Err(CliParseError {
@@ -259,8 +319,13 @@ pub fn parse_effective_command_tokens(
                 });
             }
             _ => {
-                if effective_tokens.is_empty() && normalize_spanish(tok) == "imagina" {
-                    in_imagina = true;
+                if (effective_tokens.is_empty()
+                    && matches!(normalize_spanish(tok).as_str(), "imagina" | "explora"))
+                    || (effective_tokens.len() == 1
+                        && normalize_spanish(&effective_tokens[0]) == "practica"
+                        && normalize_spanish(tok) == "3d")
+                {
+                    in_lab_subcmd = true;
                 }
                 effective_tokens.push(queue[i].clone());
                 i += 1;
@@ -279,7 +344,29 @@ pub fn parse_effective_command_tokens(
             });
         }
     }
-    let kind = classify_effective_tokens(&effective_tokens);
+    // Reject malformed exploration commands here, before the production fallback or any I/O.
+    let kind = if effective_tokens
+        .first()
+        .is_some_and(|t| normalize_spanish(t) == "explora")
+    {
+        if repeated_cycles {
+            return Err(CliParseError {
+                flag_or_token: "--ciclos".into(),
+                message: "Indica el numero de ciclos una sola vez para explorar la interfaz."
+                    .into(),
+            });
+        }
+        parse_explora_ui(&effective_tokens)?
+    } else {
+        let command = classify_effective_tokens(&effective_tokens);
+        if let CommandKind::Practica3d { tokens } = &command {
+            parse_practica_3d_tokens(tokens, max_cycles).map_err(|message| CliParseError {
+                flag_or_token: "practica 3d".into(),
+                message,
+            })?;
+        }
+        command
+    };
     Ok(ParsedCommand {
         kind,
         effective_tokens,
@@ -296,12 +383,59 @@ pub fn parse_effective_command_tokens(
     })
 }
 
+fn parse_explora_ui(tokens: &[String]) -> Result<CommandKind, CliParseError> {
+    let usage = || CliParseError {
+        flag_or_token: "explora ui".into(),
+        message: r#"Usa explora ui "blender" [--ciclos N] [--objetivo "sculpt_mode"]"#.into(),
+    };
+    let [_, ui, app, options @ ..] = tokens else {
+        return Err(usage());
+    };
+    if !ui.eq_ignore_ascii_case("ui") {
+        return Err(usage());
+    }
+    // The Win32 backend locates Blender only. Never send input to a different app by default.
+    let app_id = app.trim().to_ascii_lowercase();
+    if app_id != "blender" {
+        return Err(CliParseError {
+            flag_or_token: "explora ui".into(),
+            message: "Por ahora el adaptador de interfaz solo admite Blender.".into(),
+        });
+    }
+    let goal = match options {
+        [] => None,
+        [flag, raw] if flag == "--objetivo" && !raw.trim().starts_with('-') => {
+            let normalized = raw.trim().to_ascii_lowercase().replace([' ', '-', '_'], "");
+            let mode = match normalized.as_str() {
+                "sculptmode" => "sculpt_mode",
+                "objectmode" => "object_mode",
+                "editmode" => "edit_mode",
+                "imageeditor" => "image_editor",
+                "uveditor" => "uv_editor",
+                "shadereditor" => "shader_editor",
+                _ => return Err(usage()),
+            };
+            Some(mode.to_string())
+        }
+        _ => return Err(usage()),
+    };
+    Ok(CommandKind::ExploraUi { app_id, goal })
+}
+
 fn classify_effective_tokens(effective_tokens: &[String]) -> CommandKind {
     if effective_tokens.is_empty() {
         return CommandKind::Empty;
     }
     if normalize_spanish(&effective_tokens[0]) == "imagina" {
         return CommandKind::Imagina {
+            tokens: effective_tokens.to_vec(),
+        };
+    }
+    if effective_tokens.len() >= 2
+        && normalize_spanish(&effective_tokens[0]) == "practica"
+        && normalize_spanish(&effective_tokens[1]) == "3d"
+    {
+        return CommandKind::Practica3d {
             tokens: effective_tokens.to_vec(),
         };
     }
@@ -338,6 +472,32 @@ pub fn evaluate_boot_and_run_lab_if_applicable(
     match &parsed.kind {
         CommandKind::Imagina { tokens } => {
             run_imagina_cli_isolated(tokens, prod_knowledge_dir, lab_root, node_id)?;
+            Ok(BootDecision::LabReadOnlyExecuted)
+        }
+        CommandKind::Practica3d { tokens } => {
+            crate::core::imaginator::assert_strict_lab_path(lab_root).map_err(|e| e.to_string())?;
+            let (stop_flag, in_active_loop) = install_stop_handler()?;
+            run_practica_3d_cli_isolated(
+                tokens,
+                parsed.max_cycles,
+                &stop_flag,
+                &in_active_loop,
+                lab_root,
+                node_id,
+            )?;
+            Ok(BootDecision::LabReadOnlyExecuted)
+        }
+        CommandKind::ExploraUi { app_id, goal } => {
+            crate::core::imaginator::assert_strict_lab_path(lab_root).map_err(|e| e.to_string())?;
+            let (stop_flag, in_active_loop) = install_stop_handler()?;
+            run_explora_ui_cli_isolated(
+                app_id,
+                goal.as_deref(),
+                parsed.max_cycles,
+                &stop_flag,
+                &in_active_loop,
+                lab_root,
+            )?;
             Ok(BootDecision::LabReadOnlyExecuted)
         }
         CommandKind::Empty
@@ -400,6 +560,25 @@ pub fn handle_session_drive_login_outcome(
     }
 }
 
+/// Never start the motor without a working Ctrl+C handler. An active loop must
+/// unwind normally so that the input guards release held keys and buttons.
+fn install_stop_handler() -> Result<(Arc<AtomicBool>, Arc<AtomicBool>), String> {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let in_active_loop = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop_flag);
+    let loop_ref = Arc::clone(&in_active_loop);
+    ctrlc::set_handler(move || {
+        stop_ref.store(true, Ordering::SeqCst);
+        if !loop_ref.load(Ordering::SeqCst) {
+            println!("\nSaliendo de Doto limpiamente...");
+            std::process::exit(0);
+        }
+        println!("\n[Ctrl+C] Deteniendo la actividad en curso...");
+    })
+    .map_err(|e| format!("No se pudo activar la interrupcion con Ctrl+C. {e}"))?;
+    Ok((stop_flag, in_active_loop))
+}
+
 pub fn run() -> Result<(), String> {
     // Core.3.6.3-lab Single Unified Parser:
     // Parse argv ONCE into `ParsedCommand`. Any parse error (e.g. `--ciclos -1`) OR `imagina`
@@ -417,22 +596,7 @@ pub fn run() -> Result<(), String> {
     }
     logger::set_verbose(parsed_cli.verbose);
 
-    // Shared flags for Ctrl+C safety kill-switch
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let in_active_loop = Arc::new(AtomicBool::new(false));
-    {
-        let stop_ref = Arc::clone(&stop_flag);
-        let loop_ref = Arc::clone(&in_active_loop);
-        let _ = ctrlc::set_handler(move || {
-            stop_ref.store(true, Ordering::SeqCst);
-            if !loop_ref.load(Ordering::SeqCst) {
-                println!("\nSaliendo de Doto limpiamente...");
-                std::process::exit(0);
-            } else {
-                println!("\n[Ctrl+C] Kill-switch activado: guardando shard causal y saliendo...");
-            }
-        });
-    }
+    let (stop_flag, in_active_loop) = install_stop_handler()?;
 
     if parsed_cli.setup_only || matches!(parsed_cli.kind, CommandKind::Setup) {
         return run_setup_command();
@@ -444,11 +608,33 @@ pub fn run() -> Result<(), String> {
 
     // Read-only / lab commands decided directly from the EXACT SAME `ParsedCommand` BEFORE `hydrate_on_boot()`!
     match &parsed_cli.kind {
+        CommandKind::ExploraUi { app_id, goal } => {
+            return run_explora_ui_cli_isolated(
+                app_id,
+                goal.as_deref(),
+                parsed_cli.max_cycles,
+                &stop_flag,
+                &in_active_loop,
+                Path::new(DEFAULT_LAB_ROOT),
+            );
+        }
         CommandKind::Imagina { tokens } => {
             let node_id = load_drive_config(Path::new(".env")).node_id;
             run_imagina_cli_isolated(
                 tokens,
                 Path::new("knowledge"),
+                Path::new(DEFAULT_LAB_ROOT),
+                &node_id,
+            )?;
+            return Ok(());
+        }
+        CommandKind::Practica3d { tokens } => {
+            let node_id = load_drive_config(Path::new(".env")).node_id;
+            run_practica_3d_cli_isolated(
+                tokens,
+                parsed_cli.max_cycles,
+                &stop_flag,
+                &in_active_loop,
                 Path::new(DEFAULT_LAB_ROOT),
                 &node_id,
             )?;
@@ -586,7 +772,7 @@ pub fn run() -> Result<(), String> {
         merged_shards: 0,
         merge_report: ShardMergeReport::default(),
         pushed_remote: false,
-        note: "Solo-lectura inicial (hidratacion Drive/produccion diferida hasta primer comando distinto de 'imagina')"
+        note: "Solo lectura inicial. Drive y produccion se activan al solicitar un comando de produccion."
             .to_string(),
     };
 
@@ -664,6 +850,32 @@ pub fn run() -> Result<(), String> {
                     Path::new("knowledge"),
                     Path::new(DEFAULT_LAB_ROOT),
                     &drive.config.node_id,
+                ) {
+                    eprintln!("Error: {err}");
+                }
+                continue;
+            }
+            CommandKind::Practica3d { tokens } => {
+                if let Err(err) = run_practica_3d_cli_isolated(
+                    tokens,
+                    parsed.max_cycles.or(parsed_cli.max_cycles),
+                    &stop_flag,
+                    &in_active_loop,
+                    Path::new(DEFAULT_LAB_ROOT),
+                    &drive.config.node_id,
+                ) {
+                    eprintln!("Error: {err}");
+                }
+                continue;
+            }
+            CommandKind::ExploraUi { app_id, goal } => {
+                if let Err(err) = run_explora_ui_cli_isolated(
+                    app_id,
+                    goal.as_deref(),
+                    parsed.max_cycles.or(parsed_cli.max_cycles),
+                    &stop_flag,
+                    &in_active_loop,
+                    Path::new(DEFAULT_LAB_ROOT),
                 ) {
                     eprintln!("Error: {err}");
                 }
@@ -900,6 +1112,26 @@ fn handle_parsed_command(
             )?;
             Ok(())
         }
+        CommandKind::Practica3d { tokens } => {
+            let stop_flag = kill_switch.stop_flag();
+            run_practica_3d_cli_isolated(
+                tokens,
+                max_cycles,
+                &stop_flag,
+                in_active_loop,
+                Path::new(DEFAULT_LAB_ROOT),
+                &drive.config.node_id,
+            )?;
+            Ok(())
+        }
+        CommandKind::ExploraUi { app_id, goal } => run_explora_ui_cli_isolated(
+            app_id,
+            goal.as_deref(),
+            max_cycles,
+            &kill_switch.stop_flag(),
+            in_active_loop,
+            Path::new(DEFAULT_LAB_ROOT),
+        ),
         CommandKind::DriveLogin => {
             let mut dummy_hydrated = causal_graph.is_hydrated();
             let oauth_outcome = drive.interactive_oauth_login().map(|_| ());
@@ -1412,6 +1644,312 @@ fn handle_imagina(
     Ok(res)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPractica3d {
+    pub goal: String,
+    pub cycles: usize,
+    pub seed: u64,
+    pub reference: Option<PathBuf>,
+    pub profile_reference: Option<PathBuf>,
+}
+
+/// Parse practice options without opening files or touching Blender.
+pub fn parse_practica_3d_tokens(
+    tokens: &[String],
+    cycles_from_unified_parser: Option<usize>,
+) -> Result<ParsedPractica3d, String> {
+    if tokens.len() < 2
+        || normalize_spanish(&tokens[0]) != "practica"
+        || normalize_spanish(&tokens[1]) != "3d"
+    {
+        return Err(r#"Usa practica 3d "<objetivo>" [--ciclos N] [--semilla S] [--referencia "<frente.png>"] [--referencia-perfil "<perfil.jpg>"]"#.into());
+    }
+
+    let mut cycles = cycles_from_unified_parser.unwrap_or(8);
+    let mut seed: u64 = 42;
+    let mut reference = None;
+    let mut profile_reference = None;
+    let mut goal_parts: Vec<String> = Vec::new();
+    let mut i = 2usize;
+
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        match tok {
+            "--referencia" | "--referencia-perfil" => {
+                let slot = if tok == "--referencia" {
+                    &mut reference
+                } else {
+                    &mut profile_reference
+                };
+                if slot.is_some() {
+                    return Err(format!("Indica '{tok}' una sola vez."));
+                }
+                let Some(path) = tokens
+                    .get(i + 1)
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with('-'))
+                else {
+                    return Err(format!("Falta la ruta PNG o JPG para '{tok}'."));
+                };
+                let path = PathBuf::from(path);
+                if !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ["png", "jpg", "jpeg"]
+                            .iter()
+                            .any(|kind| ext.eq_ignore_ascii_case(kind))
+                    })
+                {
+                    return Err(format!("Se requiere una imagen PNG o JPG para '{tok}'."));
+                }
+                *slot = Some(path);
+                i += 2;
+            }
+            "--semilla" | "--seed" | "-s" => {
+                let Some(val) = tokens.get(i + 1) else {
+                    return Err(format!(
+                        "Falta un valor entero para '{tok}' en `practica 3d`"
+                    ));
+                };
+                seed = val.parse::<u64>().map_err(|_| {
+                    format!("Valor invalido '{val}' para '{tok}': debe ser un entero >= 0")
+                })?;
+                i += 2;
+            }
+            "--ciclos" | "--max-cycles" => {
+                let Some(val) = tokens.get(i + 1) else {
+                    return Err(format!(
+                        "Falta un valor entero positivo para '{tok}' en `practica 3d`"
+                    ));
+                };
+                let parsed = val.parse::<i64>().map_err(|_| {
+                    format!("Valor invalido '{val}' para '{tok}': debe ser un entero >= 1")
+                })?;
+                if parsed < 1 {
+                    return Err(format!(
+                        "Valor invalido '{val}' para '{tok}': debe ser un entero >= 1"
+                    ));
+                }
+                cycles = parsed as usize;
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Flag desconocido en `practica 3d`: '{other}'"));
+            }
+            _ => {
+                goal_parts.push(tokens[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    let goal = goal_parts.join(" ").trim().to_string();
+    if goal.is_empty() {
+        return Err(
+            "Falta el objetivo en `practica 3d`. Ejemplo: practica 3d \"busto anime\" --ciclos 6"
+                .to_string(),
+        );
+    }
+
+    Ok(ParsedPractica3d {
+        goal,
+        cycles,
+        seed,
+        reference,
+        profile_reference,
+    })
+}
+
+struct ActiveLoopFlagGuard<'a>(&'a Arc<AtomicBool>);
+impl Drop for ActiveLoopFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Only inspect the installation at this point. Window activation and input
+/// belong to the motor and remain subject to its triple kill-switch.
+fn prepare_motor_vision(
+    cfg: &MotorPracticeConfig,
+    backend: &Win32MotorBackend,
+    launcher: &RealBlenderLauncher,
+) -> Result<VisionGpuEngine, String> {
+    crate::core::imaginator::assert_strict_lab_path(&cfg.lab_root).map_err(|e| e.to_string())?;
+    match backend.locate_viewport(cfg.margins) {
+        Ok(_) => {}
+        Err(crate::core::motor_3d::MotorError::BlenderWindowNotFound(msg))
+            if msg.to_ascii_lowercase().contains("minimizado") => {}
+        Err(crate::core::motor_3d::MotorError::BlenderWindowNotFound(_)) => {
+            launcher.resolve_executable().map_err(|e| e.to_string())?;
+        }
+        Err(other) => return Err(other.to_string()),
+    }
+    Ok(VisionGpuEngine::new(
+        Path::new(DEFAULT_RUNTIME_DIR),
+        detect_gpu_profile(),
+    ))
+}
+
+fn run_explora_ui_cli_isolated(
+    app_id: &str,
+    goal: Option<&str>,
+    max_cycles: Option<usize>,
+    stop_flag: &Arc<AtomicBool>,
+    in_active_loop: &Arc<AtomicBool>,
+    lab_root: &Path,
+) -> Result<(), String> {
+    let _lab = logger::lab_scope();
+    let cfg = MotorPracticeConfig {
+        goal: goal.unwrap_or_default().to_string(),
+        cycles: max_cycles.unwrap_or(25),
+        lab_root: lab_root.to_path_buf(),
+        ..MotorPracticeConfig::default()
+    };
+    let backend = Win32MotorBackend;
+    let capturer = Win32ViewportCapturer;
+    let launcher = RealBlenderLauncher::default();
+    let ks = TripleKillSwitch::new(Arc::clone(stop_flag));
+    in_active_loop.store(true, Ordering::SeqCst);
+    let _loop_guard = ActiveLoopFlagGuard(in_active_loop);
+    let mut vision = prepare_motor_vision(&cfg, &backend, &launcher)?;
+    let adapter = MotorAdapter3D::with_launcher(&backend, &capturer, &ks, &launcher);
+    adapter
+        .explore_app_ui(app_id, cfg.cycles, goal, &cfg, Some(&mut vision))
+        .map_err(|e| e.to_string())
+}
+
+/// Runs `practica 3d` strictly isolated inside `knowledge_lab/` with real Win32 mouse/keyboard + GDI eyes.
+/// NEVER calls `hydrate_on_boot()`, NEVER writes `knowledge/`, NEVER pushes to Google Drive.
+pub fn run_practica_3d_cli_isolated(
+    tokens: &[String],
+    cycles_override: Option<usize>,
+    stop_flag: &Arc<AtomicBool>,
+    in_active_loop: &Arc<AtomicBool>,
+    lab_root: &Path,
+    node_id: &str,
+) -> Result<MotorPracticeReport, String> {
+    let _lab = logger::lab_scope();
+    let parsed = parse_practica_3d_tokens(tokens, cycles_override)?;
+    let cfg = MotorPracticeConfig {
+        goal: parsed.goal,
+        cycles: parsed.cycles,
+        seed: parsed.seed,
+        reference: parsed.reference,
+        profile_reference: parsed.profile_reference,
+        lab_root: lab_root.to_path_buf(),
+        node_id: node_id.to_string(),
+        countdown_secs: 3,
+        live_panel: true,
+        ..MotorPracticeConfig::default()
+    };
+
+    let ks = TripleKillSwitch::new(Arc::clone(stop_flag));
+    let backend = Win32MotorBackend;
+    let capturer = Win32ViewportCapturer;
+    let launcher = RealBlenderLauncher::default();
+
+    in_active_loop.store(true, Ordering::SeqCst);
+    let _loop_guard = ActiveLoopFlagGuard(in_active_loop);
+    let mut vision = prepare_motor_vision(&cfg, &backend, &launcher)?;
+
+    let report = run_practica_3d_with_launcher_and_io(
+        &cfg,
+        &backend,
+        &capturer,
+        &ks,
+        Some(&launcher),
+        Some(&mut vision),
+    )?;
+    print_motor_3d_summary(&report);
+    Ok(report)
+}
+
+/// Testable injectable entry point for `practica 3d` through the single unified parser & boot gate.
+pub fn run_practica_3d_with_io<B: MotorBackend + ?Sized, C: ViewportCapturer + ?Sized>(
+    cfg: &MotorPracticeConfig,
+    backend: &B,
+    capturer: &C,
+    kill_switch: &TripleKillSwitch,
+    vision_gpu: Option<&mut VisionGpuEngine>,
+) -> Result<MotorPracticeReport, String> {
+    run_practica_3d_with_launcher_and_io(cfg, backend, capturer, kill_switch, None, vision_gpu)
+}
+
+/// Testable entry point for `practica 3d` with optional `BlenderAppLauncher`.
+pub fn run_practica_3d_with_launcher_and_io<
+    B: MotorBackend + ?Sized,
+    C: ViewportCapturer + ?Sized,
+>(
+    cfg: &MotorPracticeConfig,
+    backend: &B,
+    capturer: &C,
+    kill_switch: &TripleKillSwitch,
+    launcher: Option<&dyn BlenderAppLauncher>,
+    vision_gpu: Option<&mut VisionGpuEngine>,
+) -> Result<MotorPracticeReport, String> {
+    let adapter = match launcher {
+        Some(l) => MotorAdapter3D::with_launcher(backend, capturer, kill_switch, l),
+        None => MotorAdapter3D::new(backend, capturer, kill_switch),
+    };
+    adapter
+        .run_practice_session(cfg, vision_gpu)
+        .map_err(|e| e.to_string())
+}
+
+fn print_motor_3d_summary(report: &MotorPracticeReport) {
+    println!();
+    println!("=============== MOTOR 3D AUTONOMO ({CORE_VERSION}) ===============");
+    println!("Objetivo     : {}", report.goal);
+    println!(
+        "Ventana      : {} (app {}x{}, viewport {}x{} @ {},{}, auto_launch={})",
+        report.window_title,
+        report.full_app_rect.width(),
+        report.full_app_rect.height(),
+        report.safe_rect.width(),
+        report.safe_rect.height(),
+        report.safe_rect.left,
+        report.safe_rect.top,
+        report.blender_auto_launched
+    );
+    if let Some(ref setup) = report.workspace_setup {
+        println!(
+            "Auto-Setup   : verificado={} | modo={} | intentos={} | roi_delta_px={:.3}% | remesh={} | simetria_x={}",
+            setup.verified,
+            setup.detected_mode.as_str(),
+            setup.attempts,
+            setup.probe_pixel_delta * 100.0,
+            setup.remesh_requested,
+            setup.symmetry_x_requested
+        );
+        let count = |n: Option<u64>| n.map_or_else(|| "n/d".to_string(), |n| n.to_string());
+        println!("Vertices HUD | {} -> {}", count(setup.vertices_before), count(setup.vertices_after));
+    }
+    println!(
+        "Resultados   : {} ciclos | {} aceptados | {} UNDO | {} sin evidencia | mejor score {:.3}",
+        report.cycles_attempted,
+        report.accepted_strokes,
+        report.reverted_strokes,
+        report.no_evidence_strokes,
+        report.best_score
+    );
+    let fmt_opt = |v: Option<f32>| v.map_or_else(|| "n/d".to_string(), |s| format!("{s:.4}"));
+    println!(
+        "Scores vista : frente={} | perfil={} | combinado={:.4}",
+        fmt_opt(report.best_front_score),
+        fmt_opt(report.best_profile_score),
+        report.combined_score
+    );
+    if let Some(ref reason) = report.aborted_reason {
+        println!("Kill-switch  : DETENIDO ({reason})");
+    }
+    println!(
+        "Shard lab    : {} (aislado de knowledge/)",
+        report.shard_path.display()
+    );
+    println!("==================================================================");
+    println!();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1428,6 +1966,150 @@ mod tests {
         assert!(parsed.study_only);
         assert_eq!(parsed.max_cycles, Some(4));
         assert!(parsed.requires_production_hydration());
+    }
+
+    #[test]
+    fn adversarial_v394_test_2_reference_png_via_unified_parser(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::motor_3d::{score_against_target, Silhouette, ViewportAngle};
+        use image::{Rgb, RgbImage, Rgba, RgbaImage};
+
+        let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = env::temp_dir().join(format!("doto 394 frente {id}.png"));
+        // The RGB channels are identical. Only alpha identifies this displaced subject.
+        let png = RgbaImage::from_fn(160, 128, |x, y| {
+            let half_width = 34 - y.saturating_sub(72) / 2;
+            let inside = (14..117).contains(&y) && x.abs_diff(104) <= half_width;
+            Rgba([100, 100, 100, if inside { 255 } else { 0 }])
+        });
+        png.save(&path)?;
+        let profile = PathBuf::from(r"C:\Mis modelos\O'Connor\Perfil.JPG");
+        let line = format!(
+            r#"practica 3d "cabeza anime" --referencia "{}" --referencia-perfil "{}" --ciclos 3 --semilla 7"#,
+            path.display(),
+            profile.display()
+        );
+        let direct = [
+            "practica",
+            "3d",
+            "cabeza anime",
+            "--referencia",
+            path.to_str().ok_or("non-UTF8 test path")?,
+            "--referencia-perfil",
+            profile.to_str().ok_or("non-UTF8 profile")?,
+            "--ciclos",
+            "3",
+            "--semilla",
+            "7",
+        ]
+        .map(str::to_owned);
+        let parsed = parse_effective_command(&line)?;
+        assert_eq!(parsed, parse_effective_command_tokens(&direct)?);
+        assert_eq!(
+            parsed,
+            parse_effective_command_tokens(&["--once".to_owned(), line])?
+        );
+        assert!(!parsed.requires_production_hydration());
+        let CommandKind::Practica3d { tokens } = parsed.kind else {
+            return Err("expected isolated practice".into());
+        };
+        let practice = parse_practica_3d_tokens(&tokens, parsed.max_cycles)?;
+        assert_eq!(practice.goal, "cabeza anime");
+        assert_eq!((practice.cycles, practice.seed), (3, 7));
+        assert_eq!(practice.profile_reference.as_ref(), Some(&profile));
+        let reference = practice.reference.as_deref().ok_or("missing front path")?;
+        assert_eq!(reference, path);
+        let loaded = Silhouette::from_reference(reference);
+        fs::remove_file(&path)?;
+        let target = loaded?;
+        let circle = RgbImage::from_fn(128, 128, |x, y| {
+            let d2 = x.abs_diff(64).pow(2) + y.abs_diff(64).pow(2);
+            Rgb([if d2 <= 44 * 44 { 200 } else { 35 }; 3])
+        });
+        let sphere = Silhouette::from_viewport(&circle).ok_or("missing sphere")?;
+        let front = ViewportAngle::Front;
+        assert_eq!(score_against_target(&target, &target, front).iou, 1.0);
+        assert!(score_against_target(&sphere, &target, front).iou < 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn v394_rejects_missing_or_duplicate_references_before_boot() {
+        for options in [
+            "--referencia",
+            "--referencia-perfil ''",
+            "--referencia --ciclos 2",
+            "--referencia --verbose frente.png",
+            "--referencia archivo.txt",
+            "--referencia uno.png --referencia dos.jpg",
+            "--referencia-perfil uno.PNG --referencia-perfil dos.jpeg",
+        ] {
+            let line = format!("practica 3d rostro {options}");
+            assert!(parse_effective_command(&line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn explora_ui_uses_the_same_isolated_route_for_argv_once_and_console() {
+        let expected = CommandKind::ExploraUi {
+            app_id: "blender".into(),
+            goal: Some("sculpt_mode".into()),
+        };
+        for parsed in [
+            parse_effective_command(r#"explora ui "blender" --ciclos 25 --objetivo "sculpt_mode""#),
+            parse_effective_command(
+                r#"-c 'explora UI Blender --objetivo "Sculpt Mode"' --ciclos 25"#,
+            ),
+            parse_effective_command_tokens(&[
+                "--verbose".into(),
+                "explora".into(),
+                "ui".into(),
+                "blender".into(),
+                "--objetivo".into(),
+                "sculpt-mode".into(),
+                "--max-cycles".into(),
+                "25".into(),
+            ]),
+        ] {
+            let command = parsed.expect("valid UI command");
+            assert_eq!(command.kind, expected);
+            assert_eq!(command.max_cycles, Some(25));
+            assert!(command.is_explora_ui());
+            assert!(command.is_isolated_lab_command());
+            assert!(!command.requires_production_hydration());
+        }
+        let no_goal = parse_effective_command("explora ui blender").expect("optional UI goal");
+        assert!(matches!(
+            no_goal.kind,
+            CommandKind::ExploraUi { goal: None, .. }
+        ));
+        assert_eq!(no_goal.max_cycles, None);
+    }
+
+    #[test]
+    fn explora_ui_rejects_unsafe_or_incomplete_commands_before_hydration() {
+        for line in [
+            "explora",
+            "explora ui",
+            "explora ui ../knowledge",
+            "explora ui krita",
+            "explora ui blender --ciclos 0",
+            "explora ui blender --ciclos -1",
+            "explora ui blender --ciclos 8 --max-cycles 9",
+            "explora ui blender --objetivo",
+            "explora ui blender --objetivo quit",
+            "explora ui blender --objetivo edit_mode --objetivo sculpt_mode",
+            "explora ui blender sync",
+            "explora ui blender --setup",
+            "--smoke-v35 --once 'explora ui blender'",
+        ] {
+            assert!(parse_effective_command(line).is_err(), "{line}");
+        }
+        let args = ["explora".into(), "ui".into(), "blender".into()];
+        let prod = Path::new("knowledge");
+        let err = evaluate_boot_and_run_lab_if_applicable(&args, prod, prod, "test")
+            .expect_err("reject a production path before starting Win32 I/O");
+        assert!(err.contains("LabIsolationViolation"), "{err}");
     }
 
     #[test]
@@ -1925,6 +2607,480 @@ mod tests {
         assert_eq!(empty_graph.len(), 3);
         assert!(empty_graph.is_local_loaded());
         assert!(!empty_graph.is_write_enabled());
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    /// Adversarial Test 1 (Aislamiento `lab` via parser único):
+    /// Executing `practica 3d "busto anime" --ciclos 3` via the single unified parser MUST NEVER
+    /// trigger `hydrate_on_boot()` or write/modify anything in production `knowledge/`.
+    #[test]
+    fn adversarial_test_1_practica_3d_unified_parser_stays_isolated_and_never_touches_knowledge() {
+        use crate::core::motor_3d::{
+            load_verified_motor_records, CageMargins, CageZone, MotorBackend, MotorButton,
+            MotorError, MotorKey, ScreenRect, ViewportCage, ViewportCapturer,
+        };
+        use image::{Rgb, RgbImage};
+        use std::sync::Mutex;
+
+        struct IsolatedMockBackend {
+            cage: ViewportCage,
+            cursor: Mutex<(i32, i32)>,
+        }
+        impl MotorBackend for IsolatedMockBackend {
+            fn locate_viewport(&self, _margins: CageMargins) -> Result<ViewportCage, MotorError> {
+                Ok(self.cage.clone())
+            }
+            fn focus_viewport(&self, _cage: &ViewportCage) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn is_viewport_foreground(&self, _cage: &ViewportCage) -> bool {
+                true
+            }
+            fn cursor_pos(&self) -> Option<(i32, i32)> {
+                Some(*self.cursor.lock().unwrap())
+            }
+            fn move_cursor_in_zone(
+                &self,
+                cage: &ViewportCage,
+                zone: CageZone,
+                x: i32,
+                y: i32,
+            ) -> Result<(i32, i32), MotorError> {
+                let c = cage.clamp_in_zone(zone, x, y);
+                *self.cursor.lock().unwrap() = c;
+                Ok(c)
+            }
+            fn mouse_down(&self, _button: MotorButton) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn mouse_up(&self, _button: MotorButton) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn key_down(&self, _key: MotorKey) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn key_up(&self, _key: MotorKey) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn type_unicode_char(&self, _ch: char) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn sleep_ms(&self, _ms: u64) {}
+        }
+
+        struct ImprovingCapturer {
+            frames: Vec<RgbImage>,
+            idx: Mutex<usize>,
+        }
+        impl ViewportCapturer for ImprovingCapturer {
+            fn inspect_mode_hud_override(&self) -> Option<String> {
+                Some("Sculpt Mode".into())
+            }
+
+            fn capture_viewport(&self, _cage: &ViewportCage) -> Result<RgbImage, MotorError> {
+                let mut i = self.idx.lock().unwrap();
+                let img = self.frames[*i % self.frames.len()].clone();
+                *i += 1;
+                Ok(img)
+            }
+        }
+
+        let make_frame = |asym: i32| {
+            let mut img = RgbImage::from_pixel(160, 120, Rgb([40, 42, 48]));
+            for y in 0..120u32 {
+                for x in 0..160u32 {
+                    let mut dx = (x as f32 - 80.0) / 27.0;
+                    let dy = (y as f32 - 60.0) / 37.0;
+                    if asym != 0 && x > 80 {
+                        dx = (x as i32 - 80 - asym) as f32 / 39.0;
+                    }
+                    if dx * dx + dy * dy <= 1.0 {
+                        img.put_pixel(x, y, Rgb([200, 202, 210]));
+                    }
+                }
+            }
+            img
+        };
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace = std::env::temp_dir().join(format!("doto_adv1_practica3d_{nanos}"));
+        let prod_dir = workspace.join("knowledge");
+        let prod_shards = prod_dir.join("shards");
+        let lab_root = workspace.join("knowledge_lab");
+        fs::create_dir_all(&prod_shards).unwrap();
+
+        let prod_graph_path = prod_dir.join("causal_graph.jsonl");
+        let mut prod_graph = CausalGraph::new();
+        prod_graph.mark_hydrated();
+        prod_graph.upsert_concept(ConceptNode::new_hypothesis(
+            "blender",
+            "busto",
+            "prod_seed",
+            vec!["sculpt".into()],
+            "forma",
+            "prod://src",
+            "pc_prod",
+        ));
+        prod_graph
+            .save_jsonl_atomic(&prod_graph_path, None)
+            .unwrap();
+
+        let bytes_before = fs::read(&prod_graph_path).unwrap();
+        let hash_before = format!("{:x}", Sha256::digest(&bytes_before));
+        let mtime_before = fs::metadata(&prod_graph_path).unwrap().modified().unwrap();
+        let mut entries_before: Vec<PathBuf> = fs::read_dir(&prod_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries_before.sort();
+
+        // 1. Parse via SINGLE unified parser (both `--once` and direct CLI forms)
+        let parsed = parse_effective_command_tokens(&[
+            "--once".into(),
+            "practica 3d \"busto anime\" --ciclos 3 --semilla 42".into(),
+        ])
+        .unwrap();
+        assert!(parsed.is_practica_3d());
+        assert!(parsed.is_isolated_lab_command());
+        assert!(
+            !parsed.requires_production_hydration(),
+            "practica 3d NUNCA debe disparar hydrate_on_boot()"
+        );
+        assert_eq!(parsed.max_cycles, Some(3));
+
+        // Compound invalid flag `--ciclos -1` MUST fail cleanly before touching anything
+        assert!(parse_effective_command("practica 3d \"busto anime\" --ciclos -1").is_err());
+
+        // 2. Execute parsed `practica 3d` command with deterministic backend into `knowledge_lab/`
+        let tokens = match &parsed.kind {
+            CommandKind::Practica3d { tokens } => tokens.clone(),
+            other => panic!("Se esperaba CommandKind::Practica3d, obtuvo: {other:?}"),
+        };
+        let p3d = parse_practica_3d_tokens(&tokens, parsed.max_cycles).unwrap();
+        assert_eq!(p3d.goal, "busto anime");
+        assert_eq!(p3d.cycles, 3);
+        assert_eq!(p3d.seed, 42);
+
+        let cage = ViewportCage::from_client_rect(
+            999,
+            "Blender 5.3",
+            ScreenRect {
+                left: 0,
+                top: 0,
+                right: 1600,
+                bottom: 900,
+            },
+            CageMargins::default(),
+        )
+        .unwrap();
+        let center = cage.norm_to_screen(0.5, 0.5);
+        let backend = IsolatedMockBackend {
+            cage,
+            cursor: Mutex::new(center),
+        };
+        let bad = make_frame(16);
+        let good = make_frame(0);
+        let capturer = ImprovingCapturer {
+            frames: vec![
+                bad.clone(),
+                good.clone(),
+                bad.clone(),
+                good.clone(),
+                bad,
+                good,
+            ],
+            idx: Mutex::new(0),
+        };
+        let ks = TripleKillSwitch::new(Arc::new(AtomicBool::new(false)));
+        let cfg = MotorPracticeConfig {
+            goal: p3d.goal,
+            cycles: p3d.cycles,
+            seed: p3d.seed,
+            lab_root: lab_root.clone(),
+            node_id: "pc_adv1".to_string(),
+            countdown_secs: 0,
+            live_panel: false,
+            stroke_steps: 6,
+            step_delay_ms: 0,
+            auto_setup_workspace: false,
+            ..MotorPracticeConfig::default()
+        };
+
+        let report = run_practica_3d_with_io(&cfg, &backend, &capturer, &ks, None).unwrap();
+        assert_eq!(report.accepted_strokes, 3);
+        assert!(report.shard_path.starts_with(&lab_root));
+        assert_eq!(
+            load_verified_motor_records(&report.shard_path)
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // 3. Prove production `knowledge/` suffered ZERO writes, identical SHA-256, identical mtime, identical entries!
+        let bytes_after = fs::read(&prod_graph_path).unwrap();
+        let hash_after = format!("{:x}", Sha256::digest(&bytes_after));
+        let mtime_after = fs::metadata(&prod_graph_path).unwrap().modified().unwrap();
+        let mut entries_after: Vec<PathBuf> = fs::read_dir(&prod_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries_after.sort();
+
+        assert_eq!(hash_before, hash_after);
+        assert_eq!(bytes_before, bytes_after);
+        assert_eq!(mtime_before, mtime_after);
+        assert_eq!(entries_before, entries_after);
+
+        // 4. Prove lab guard rejects pointing `lab_root` at production `knowledge/`!
+        let hostile_cfg = MotorPracticeConfig {
+            lab_root: prod_dir.clone(),
+            ..cfg
+        };
+        let err =
+            run_practica_3d_with_io(&hostile_cfg, &backend, &capturer, &ks, None).unwrap_err();
+        assert!(err.contains("LabIsolationViolation"), "err={err}");
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    /// Core.3.8.0-lab Adversarial Test 4 (Aislamiento `lab` completo con auto-launch y auto-setup):
+    /// Executing `practica 3d` with autonomous launcher + `setup_sculpt_workspace` + sculpting cycles
+    /// MUST NEVER trigger `hydrate_on_boot()` or modify production `knowledge/`.
+    #[test]
+    fn adversarial_v380_test_4_practica_3d_with_auto_setup_never_touches_knowledge_or_hydrates() {
+        use crate::core::motor_3d::{
+            load_verified_motor_records, BlenderAppLauncher, CageMargins, CageZone, MotorBackend,
+            MotorButton, MotorError, MotorKey, ScreenRect, ViewportCapturer, WindowCage,
+        };
+        use image::{Rgb, RgbImage};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        struct AutoLaunchMockBackend {
+            cage: WindowCage,
+            opened: Arc<AtomicBool>,
+            cursor: Mutex<(i32, i32)>,
+        }
+        impl MotorBackend for AutoLaunchMockBackend {
+            fn locate_viewport(&self, _margins: CageMargins) -> Result<WindowCage, MotorError> {
+                if self.opened.load(Ordering::SeqCst) {
+                    Ok(self.cage.clone())
+                } else {
+                    Err(MotorError::BlenderWindowNotFound("cerrado".into()))
+                }
+            }
+            fn focus_viewport(&self, _cage: &WindowCage) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn is_viewport_foreground(&self, _cage: &WindowCage) -> bool {
+                true
+            }
+            fn cursor_pos(&self) -> Option<(i32, i32)> {
+                Some(*self.cursor.lock().unwrap())
+            }
+            fn move_cursor_in_zone(
+                &self,
+                cage: &WindowCage,
+                zone: CageZone,
+                x: i32,
+                y: i32,
+            ) -> Result<(i32, i32), MotorError> {
+                let pt = cage.clamp_in_zone(zone, x, y);
+                *self.cursor.lock().unwrap() = pt;
+                Ok(pt)
+            }
+            fn mouse_down(&self, _button: MotorButton) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn mouse_up(&self, _button: MotorButton) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn key_down(&self, _key: MotorKey) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn key_up(&self, _key: MotorKey) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn type_unicode_char(&self, _ch: char) -> Result<(), MotorError> {
+                Ok(())
+            }
+            fn sleep_ms(&self, _ms: u64) {}
+        }
+
+        struct FakeLauncher {
+            opened: Arc<AtomicBool>,
+        }
+        impl BlenderAppLauncher for FakeLauncher {
+            fn resolve_executable(&self) -> Result<PathBuf, MotorError> {
+                Ok(PathBuf::from(r"C:\Fake\Blender 5.3\blender.exe"))
+            }
+            fn spawn_detached(&self, _exe: &Path) -> Result<(), MotorError> {
+                self.opened.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct SeqCap {
+            frames: Vec<RgbImage>,
+            idx: Mutex<usize>,
+        }
+        impl ViewportCapturer for SeqCap {
+            fn inspect_mode_hud_override(&self) -> Option<String> {
+                Some("Sculpt Mode".into())
+            }
+
+            fn capture_viewport(&self, _cage: &WindowCage) -> Result<RgbImage, MotorError> {
+                let mut i = self.idx.lock().unwrap();
+                let img = self.frames[*i % self.frames.len()].clone();
+                *i += 1;
+                Ok(img)
+            }
+        }
+
+        let make_frame = |asym: i32| {
+            let mut img = RgbImage::from_pixel(160, 120, Rgb([40, 42, 48]));
+            for y in 0..120u32 {
+                for x in 0..160u32 {
+                    let mut dx = (x as f32 - 80.0) / 27.0;
+                    let dy = (y as f32 - 60.0) / 37.0;
+                    if asym != 0 && x > 80 {
+                        dx = (x as i32 - 80 - asym) as f32 / 39.0;
+                    }
+                    if dx * dx + dy * dy <= 1.0 {
+                        img.put_pixel(x, y, Rgb([200, 202, 210]));
+                    }
+                }
+            }
+            img
+        };
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace = std::env::temp_dir().join(format!("doto_v380_adv4_iso_{nanos}"));
+        let prod_dir = workspace.join("knowledge");
+        let prod_shards = prod_dir.join("shards");
+        let lab_root = workspace.join("knowledge_lab");
+        fs::create_dir_all(&prod_shards).unwrap();
+
+        let prod_graph_path = prod_dir.join("causal_graph.jsonl");
+        let mut prod_graph = CausalGraph::new();
+        prod_graph.mark_hydrated();
+        prod_graph.upsert_concept(ConceptNode::new_hypothesis(
+            "blender",
+            "esculpido",
+            "seed_prod",
+            vec!["sculpt".into()],
+            "malla",
+            "prod://ref",
+            "pc_prod",
+        ));
+        prod_graph
+            .save_jsonl_atomic(&prod_graph_path, None)
+            .unwrap();
+
+        let bytes_before = fs::read(&prod_graph_path).unwrap();
+        let hash_before = format!("{:x}", Sha256::digest(&bytes_before));
+        let mtime_before = fs::metadata(&prod_graph_path).unwrap().modified().unwrap();
+
+        // Single unified parser gate: compound `--once` with `--solo-estudio` + `practica 3d` MUST NOT hydrate prod!
+        let parsed = parse_effective_command_tokens(&[
+            "--once".into(),
+            "--solo-estudio practica 3d \"cabeza anime\" --ciclos 2 --semilla 77".into(),
+        ])
+        .unwrap();
+        assert!(parsed.is_practica_3d());
+        assert!(!parsed.requires_production_hydration());
+
+        let tokens = match &parsed.kind {
+            CommandKind::Practica3d { tokens } => tokens.clone(),
+            other => panic!("Esperado Practica3d, obtuvo {other:?}"),
+        };
+        let p3d = parse_practica_3d_tokens(&tokens, parsed.max_cycles).unwrap();
+
+        let cage = WindowCage::from_client_rect(
+            42,
+            "Blender 5.3",
+            ScreenRect {
+                left: 0,
+                top: 0,
+                right: 1600,
+                bottom: 900,
+            },
+            CageMargins::default(),
+        )
+        .unwrap();
+        let opened = Arc::new(AtomicBool::new(false));
+        let backend = AutoLaunchMockBackend {
+            cursor: Mutex::new(cage.norm_to_screen(0.5, 0.5)),
+            cage,
+            opened: Arc::clone(&opened),
+        };
+        let launcher = FakeLauncher { opened };
+        let bad = make_frame(16);
+        let good = make_frame(0);
+        // Frames: [setup probe before, setup probe after, cycle1 before, cycle1 after, cycle2 before, cycle2 after]
+        let capturer = SeqCap {
+            frames: vec![
+                bad.clone(),
+                good.clone(),
+                bad.clone(),
+                good.clone(),
+                bad,
+                good,
+            ],
+            idx: Mutex::new(0),
+        };
+        let ks = TripleKillSwitch::new(Arc::new(AtomicBool::new(false)));
+        let cfg = MotorPracticeConfig {
+            goal: p3d.goal,
+            cycles: p3d.cycles,
+            seed: p3d.seed,
+            lab_root: lab_root.clone(),
+            node_id: "pc_v380_iso".to_string(),
+            countdown_secs: 0,
+            live_panel: false,
+            stroke_steps: 6,
+            step_delay_ms: 0,
+            auto_launch_blender: true,
+            auto_setup_workspace: true,
+            ..MotorPracticeConfig::default()
+        };
+
+        let report = run_practica_3d_with_launcher_and_io(
+            &cfg,
+            &backend,
+            &capturer,
+            &ks,
+            Some(&launcher),
+            None,
+        )
+        .unwrap();
+        assert!(report.blender_auto_launched);
+        assert!(report.workspace_setup.as_ref().is_some_and(|s| s.verified));
+        assert_eq!(report.accepted_strokes, 2);
+        assert!(report.shard_path.starts_with(&lab_root));
+        assert_eq!(
+            load_verified_motor_records(&report.shard_path)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Production `knowledge/` MUST remain 100% untouched (identical bytes, hash, and mtime)!
+        let bytes_after = fs::read(&prod_graph_path).unwrap();
+        let hash_after = format!("{:x}", Sha256::digest(&bytes_after));
+        let mtime_after = fs::metadata(&prod_graph_path).unwrap().modified().unwrap();
+        assert_eq!(bytes_before, bytes_after);
+        assert_eq!(hash_before, hash_after);
+        assert_eq!(mtime_before, mtime_after);
 
         let _ = fs::remove_dir_all(&workspace);
     }

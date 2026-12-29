@@ -211,6 +211,8 @@ pub const ALLOWED_BRIDGE_METHODS: &[&str] = &[
     "ping",
     "get_scene_state",
     "reset_scene",
+    "enter_practice_sandbox",
+    "exit_practice_sandbox",
     "delete_object",
     "checkpoint_undo",
     "restore_checkpoint",

@@ -1,19 +1,26 @@
 use crate::brain::planner::normalize_spanish;
 use crate::brain::ImageInput;
+use crate::core::logger;
 use crate::discovery::{discover_yt_dlp, YtDlpCommand};
 use crate::eyes::capture::encode_image_to_frame;
 use crate::hands::KillSwitch;
 use crate::knowledge::KnowledgeStore;
 use rand::Rng;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
 use scraper::{Html, Selector};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::Duration;
 use url::Url;
+
+/// Single authoritative minimum byte/character length for accepted web source text,
+/// shared uniformly across web fallback providers (`sources.rs`) and causal observation (`engine_v35.rs`).
+pub const MIN_WEB_CONTENT_BYTES: usize = 120;
 
 #[derive(Debug, Clone)]
 pub struct StudyMaterial {
@@ -23,6 +30,433 @@ pub struct StudyMaterial {
     pub kind: String, // "web", "article", "video", "inbox"
     pub text: String,
     pub images: Vec<ImageInput>,
+}
+
+/// Normalizes, deduplicates, strips filler stopwords, and trims a web search query
+/// strictly to `<= max_words` (hard ceiling 7 keywords) so search engines and open APIs
+/// receive crisp, high-signal queries instead of bloated repeated strings.
+pub fn normalize_and_trim_search_query(topic: &str, subtopic: &str, max_words: usize) -> String {
+    const STOPWORDS: &[&str] = &[
+        "de", "del", "la", "el", "los", "las", "y", "e", "o", "u", "en", "para", "por", "con",
+        "sin", "un", "una", "unos", "unas", "al", "lo", "se", "su", "sus", "que", "como", "sobre",
+        "the", "and", "of", "for", "to", "in", "on", "with", "from", "by", "a", "an", "is", "are",
+        "technical", "documentation", "docs", "aprende", "estudia", "estudio", "aprender",
+    ];
+    const PRIMARY_TOOLS: &[&str] = &[
+        "blender", "rust", "python", "godot", "cargo", "unreal", "unity", "hardware", "gpu", "cpu",
+    ];
+    const SECONDARY_ANCHORS: &[&str] = &[
+        "anime", "anatomia", "anatomy", "shader", "toon", "pbr", "sculpt", "rigging",
+    ];
+
+    let cap = max_words.clamp(1, 7);
+    let tokenize = |raw: &str| -> Vec<String> {
+        normalize_spanish(raw)
+            .split(|c: char| !c.is_alphanumeric() && c != '+' && c != '#')
+            .map(str::trim)
+            .filter(|w| !w.is_empty() && (w.len() >= 2 || *w == "c"))
+            .filter(|w| !STOPWORDS.contains(w))
+            .map(str::to_string)
+            .collect()
+    };
+
+    let topic_tokens = tokenize(topic);
+    let sub_tokens = tokenize(subtopic);
+
+    let mut out: Vec<String> = Vec::with_capacity(cap);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_unique = |tok: &str| -> usize {
+        if out.len() >= cap {
+            return out.len();
+        }
+        let key = tok.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(tok.to_string());
+        }
+        out.len()
+    };
+
+    // 1A. Prioritize primary tool/platform anchor FIRST (e.g. "blender", "rust", "gpu")
+    for t in topic_tokens.iter().chain(sub_tokens.iter()) {
+        if PRIMARY_TOOLS.contains(&t.as_str()) && push_unique(t) >= 2 {
+            break;
+        }
+    }
+    // 1B. Add up to 1 secondary domain anchor (e.g. "anime", "anatomia") if room remains
+    for t in &topic_tokens {
+        if SECONDARY_ANCHORS.contains(&t.as_str()) {
+            let _ = push_unique(t);
+            break;
+        }
+    }
+    // 2. Include core subtopic keywords next (most specific)
+    for s in &sub_tokens {
+        let _ = push_unique(s);
+    }
+    // 3. Fill remaining slots up to `cap` with unique topic tokens
+    for t in &topic_tokens {
+        let _ = push_unique(t);
+    }
+
+    out.join(" ")
+}
+
+/// Formats exact reqwest HTTP failure diagnostics (`is_timeout`, `is_connect`, `status`)
+/// for clean troubleshooting in `logs/doto_v35.log`.
+pub fn describe_reqwest_error(err: &reqwest::Error) -> String {
+    format!(
+        "is_timeout={} is_connect={} is_request={} status={:?} detail={}",
+        err.is_timeout(),
+        err.is_connect(),
+        err.is_request(),
+        err.status().map(|s| s.as_u16()),
+        err
+    )
+}
+
+pub type WebSourceProvider<'a> = &'a dyn Fn(&str) -> Result<StudyMaterial, String>;
+
+fn domain_token_matches(hay_tok: &str, needle: &str) -> bool {
+    if hay_tok == needle {
+        return true;
+    }
+    // Allow cross-language technical cognates (`proporciones` <-> `proportional`, `anatomia` <-> `anatomy`)
+    // ONLY on long roots (>= 6 chars with shared 5-char stem), NEVER short substring collisions (`ropa` in `europa`)!
+    if needle.len() >= 6 && hay_tok.len() >= 6 {
+        let n_stem: String = needle.chars().take(5).collect();
+        let h_stem: String = hay_tok.chars().take(5).collect();
+        if n_stem == h_stem {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_web_domain_overlap_stats(text: &str, topic: &str, subtopic: &str) -> (usize, usize, usize) {
+    const STOPWORDS: &[&str] = &[
+        "de", "del", "la", "el", "los", "las", "y", "en", "para", "por", "con", "sin", "un", "una",
+        "sobre", "como", "the", "and", "of", "for", "to", "in", "on", "with", "from", "by",
+        "aprende", "estudia", "fundamentos", "practica", "guiada", "diagnostico", "fallos",
+    ];
+    let hay_norm = normalize_spanish(text);
+    let hay_tokens: Vec<&str> = hay_norm
+        .split(|c: char| !c.is_alphanumeric() && c != '+' && c != '#')
+        .filter(|t| t.len() >= 3)
+        .collect();
+    let mut seen = HashSet::new();
+    let mut distinct_hits = 0usize;
+    let mut total_occurrences = 0usize;
+    for part in [topic, subtopic] {
+        for raw_w in
+            normalize_spanish(part).split(|c: char| !c.is_alphanumeric() && c != '+' && c != '#')
+        {
+            if raw_w.len() >= 3 && !STOPWORDS.contains(&raw_w) && seen.insert(raw_w.to_string()) {
+                let occ = hay_tokens
+                    .iter()
+                    .filter(|t| domain_token_matches(t, raw_w))
+                    .count();
+                if occ > 0 {
+                    distinct_hits += 1;
+                    total_occurrences = total_occurrences.saturating_add(occ);
+                }
+            }
+        }
+    }
+    (distinct_hits, total_occurrences, seen.len())
+}
+
+/// Counts meaningful non-stopword whole-token domain hits inside `text` for `(topic, subtopic)`.
+pub fn count_web_domain_overlap(text: &str, topic: &str, subtopic: &str) -> usize {
+    count_web_domain_overlap_stats(text, topic, subtopic).0
+}
+
+fn strip_leading_title_echo<'a>(body: &'a str, title: &str) -> &'a str {
+    let b = body.trim();
+    let t = title.trim();
+    if t.is_empty() {
+        return b;
+    }
+    let t_norm = normalize_spanish(t);
+    if t_norm.is_empty() {
+        return b;
+    }
+    if let Some((first_line, rest)) = b.split_once('\n') {
+        if normalize_spanish(first_line) == t_norm {
+            return rest.trim();
+        }
+    }
+    let b_norm = normalize_spanish(b);
+    if b_norm.starts_with(&t_norm) && b.len() >= t.len() && b.is_char_boundary(t.len()) {
+        return b[t.len()..]
+            .trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '-' || c == '|');
+    }
+    b
+}
+
+/// Unified relevance + length validator executed INSIDE the web fallback provider loop.
+/// Validates STRICTLY the page BODY (never letting a keyword match in `mat.title` alone or a
+/// leading title echo approve an irrelevant page!), rejects `< MIN_WEB_CONTENT_BYTES` (120 bytes),
+/// and rejects boilerplate/cookie pages so fallback advances cleanly to the next provider.
+pub fn is_web_material_relevant_for_topic(mat: &StudyMaterial, topic: &str, subtopic: &str) -> bool {
+    let body = strip_leading_title_echo(&mat.text, &mat.title);
+    if body.len() < MIN_WEB_CONTENT_BYTES {
+        return false;
+    }
+    let term_count = body
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| w.len() >= 4)
+        .take(3)
+        .count();
+    if term_count < 2 {
+        return false;
+    }
+    // Evaluate domain overlap STRICTLY against the body — NEVER merge `mat.title`!
+    let (body_hits, total_occ, query_term_count) =
+        count_web_domain_overlap_stats(body, topic, subtopic);
+    if body_hits == 0 {
+        return false;
+    }
+    // Reject English/Spanish boilerplate/cookie/login pages unless body deeply matches domain
+    let body_lower = normalize_spanish(body);
+    let boilerplate_signals = [
+        "accept all cookies",
+        "aceptar todas las cookies",
+        "privacy policy",
+        "politica de privacidad",
+        "terms of service",
+        "terminos de servicio",
+        "newsletter signup",
+        "suscribete al boletin",
+        "enable javascript",
+        "page not found",
+        "pagina no encontrada",
+        "cookie banner",
+        "aviso legal",
+        "mapa del sitio",
+        "iniciar sesion",
+        "sign in",
+    ]
+    .iter()
+    .filter(|m| body_lower.contains(**m))
+    .count();
+    if boilerplate_signals >= 2 && body_hits < 2 {
+        return false;
+    }
+    // For multi-term queries, a single incidental mention (e.g. a smoothie recipe mentioning
+    // "blender" once while titled "Falda en Blender") MUST NOT stop the fallback!
+    if query_term_count >= 2 && body_hits < 2 {
+        return total_occ >= 3 && boilerplate_signals == 0;
+    }
+    true
+}
+
+/// Pure generic fallback orchestrator: tries real web source providers in order, validating BOTH
+/// `MIN_WEB_CONTENT_BYTES` (120) AND domain relevance INSIDE the loop so an irrelevant 212-byte
+/// page is rejected immediately and fallback continues to the next provider.
+pub fn discover_with_fallback_providers<F>(
+    trimmed_query: &str,
+    providers: &[(&str, F)],
+) -> Result<StudyMaterial, String>
+where
+    F: Fn(&str) -> Result<StudyMaterial, String>,
+{
+    discover_with_fallback_providers_checked(trimmed_query, trimmed_query, "", providers)
+}
+
+/// Topic/subtopic-aware fallback orchestrator validating size (`>= 120`) AND relevance before stopping.
+pub fn discover_with_fallback_providers_checked<F>(
+    trimmed_query: &str,
+    topic: &str,
+    subtopic: &str,
+    providers: &[(&str, F)],
+) -> Result<StudyMaterial, String>
+where
+    F: Fn(&str) -> Result<StudyMaterial, String>,
+{
+    let mut errors = Vec::new();
+    for (name, provider) in providers {
+        match provider(trimmed_query) {
+            Ok(mat) if is_web_material_relevant_for_topic(&mat, topic, subtopic) => return Ok(mat),
+            Ok(mat) => {
+                let len = mat.text.trim().len();
+                let body = strip_leading_title_echo(&mat.text, &mat.title);
+                let hits = count_web_domain_overlap(body, topic, subtopic);
+                let msg = if len < MIN_WEB_CONTENT_BYTES {
+                    format!("{name}: contenido insuficiente ({len} < {MIN_WEB_CONTENT_BYTES} bytes)")
+                } else {
+                    format!("{name}: pagina irrelevante ({len} bytes, {hits} coincidencia(s) validas con '{topic}/{subtopic}') -> descartada")
+                };
+                logger::log_warn("sources", &msg);
+                errors.push(msg);
+            }
+            Err(err) => {
+                let msg = format!("{name}: {err}");
+                logger::log_warn("sources", &msg);
+                errors.push(msg);
+            }
+        }
+    }
+    Err(format!(
+        "Todas las fuentes reales fallaron o fueron irrelevantes para '{trimmed_query}' ({})",
+        errors.join(" | ")
+    ))
+}
+
+/// Pure parser for MediaWiki `action=query&list=search&format=json` responses.
+pub fn parse_wikipedia_search_page_ids(body: &str) -> Vec<(u64, String)> {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    v["query"]["search"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item["pageid"].as_u64()?;
+                    let title = item["title"].as_str()?.trim().to_string();
+                    Some((id, title))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Pure parser for MediaWiki `action=query&prop=extracts&explaintext=1&format=json` responses.
+pub fn parse_wikipedia_extract_json(body: &str, lang: &str) -> Option<StudyMaterial> {
+    let v = serde_json::from_str::<Value>(body).ok()?;
+    let pages = v["query"]["pages"].as_object()?;
+    for (pid, page) in pages {
+        let title = page["title"].as_str().unwrap_or("").trim();
+        let extract = page["extract"].as_str().unwrap_or("").trim();
+        if !title.is_empty() && extract.len() >= MIN_WEB_CONTENT_BYTES {
+            let url = format!("https://{lang}.wikipedia.org/?curid={pid}");
+            return Some(StudyMaterial {
+                source_id: format!("wiki:{lang}:{pid}"),
+                url_or_path: url,
+                title: title.to_string(),
+                kind: "wikipedia_api".to_string(),
+                text: truncate_chars(extract, 4200),
+                images: vec![],
+            });
+        }
+    }
+    None
+}
+
+/// Pure parser for DuckDuckGo Instant Answer JSON (`api.duckduckgo.com/?format=json`).
+pub fn parse_ddg_instant_json(body: &str, query: &str) -> Option<StudyMaterial> {
+    let v = serde_json::from_str::<Value>(body).ok()?;
+    let mut chunks = Vec::new();
+    if let Some(abs) = v["AbstractText"].as_str() {
+        let trimmed = abs.trim();
+        if !trimmed.is_empty() {
+            chunks.push(trimmed.to_string());
+        }
+    }
+    if let Some(related) = v["RelatedTopics"].as_array() {
+        for item in related.iter().take(6) {
+            if let Some(txt) = item["Text"].as_str() {
+                let t = txt.trim();
+                if !t.is_empty() {
+                    chunks.push(t.to_string());
+                }
+            } else if let Some(sub) = item["Topics"].as_array() {
+                for nested in sub.iter().take(3) {
+                    if let Some(txt) = nested["Text"].as_str() {
+                        let t = txt.trim();
+                        if !t.is_empty() {
+                            chunks.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let joined = chunks.join(" ");
+    if joined.len() < MIN_WEB_CONTENT_BYTES {
+        return None;
+    }
+    let title = v["Heading"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(query)
+        .to_string();
+    let url = v["AbstractURL"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://api.duckduckgo.com/")
+        .to_string();
+    Some(StudyMaterial {
+        source_id: format!("ddg_ia:{}", canonical_source_key(&title)),
+        url_or_path: url,
+        title,
+        kind: "ddg_instant_api".to_string(),
+        text: truncate_chars(&joined, 3800),
+        images: vec![],
+    })
+}
+
+/// Selects official documentation URLs matching a topic/subtopic (real HTTP GET, never hardcoded text).
+fn official_doc_urls_for(topic: &str, subtopic: &str) -> Vec<&'static str> {
+    let combined = format!("{} {}", normalize_spanish(topic), normalize_spanish(subtopic));
+    if combined.contains("rust") || combined.contains("cargo") || combined.contains("concurrencia") {
+        if combined.contains("concurrencia") || combined.contains("hilo") || combined.contains("thread") {
+            return vec![
+                "https://doc.rust-lang.org/book/ch16-00-concurrency.html",
+                "https://doc.rust-lang.org/book/ch16-01-threads.html",
+            ];
+        }
+        return vec![
+            "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+            "https://doc.rust-lang.org/book/ch10-02-traits.html",
+        ];
+    }
+    if combined.contains("blender")
+        || combined.contains("anatomia")
+        || combined.contains("escultura")
+        || combined.contains("modelado")
+        || combined.contains("topologia")
+        || combined.contains("proporcion")
+        || combined.contains("craneo")
+        || combined.contains("rostro")
+        || combined.contains("cabello")
+        || combined.contains("shader")
+    {
+        if combined.contains("cabello") || combined.contains("curva") || combined.contains("bezier") {
+            return vec![
+                "https://docs.blender.org/manual/en/latest/modeling/curves/introduction.html",
+                "https://docs.blender.org/manual/en/latest/modeling/curves/properties/geometry.html",
+            ];
+        }
+        if combined.contains("shader") || combined.contains("toon") || combined.contains("material") {
+            return vec![
+                "https://docs.blender.org/manual/en/latest/render/shader_nodes/shader/principled.html",
+                "https://docs.blender.org/manual/en/latest/render/shader_nodes/converter/color_ramp.html",
+            ];
+        }
+        if combined.contains("sculpt")
+            || combined.contains("anatomia")
+            || combined.contains("craneo")
+            || combined.contains("rostro")
+            || combined.contains("proporcion")
+            || combined.contains("canon")
+            || combined.contains("torso")
+            || combined.contains("extremidad")
+        {
+            return vec![
+                "https://docs.blender.org/manual/en/latest/sculpt_paint/sculpting/introduction.html",
+                "https://docs.blender.org/manual/en/latest/modeling/meshes/editing/mesh/transform/proportional_edit.html",
+            ];
+        }
+        return vec![
+            "https://docs.blender.org/manual/en/latest/modeling/meshes/introduction.html",
+            "https://docs.blender.org/manual/en/latest/modeling/modifiers/generate/subdivision_surface.html",
+        ];
+    }
+    Vec::new()
 }
 
 /// Rewrites a Spanish/mixed topic + subtopic into a crisp 3-5 word English search query
@@ -372,10 +806,24 @@ pub struct ResearchFetcher {
 
 impl ResearchFetcher {
     pub fn new() -> Result<Self, String> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static("es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7"),
+        );
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static(
+                "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            ),
+        );
+
         let client = Client::builder()
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .timeout(Duration::from_secs(9))
+            .connect_timeout(Duration::from_secs(8))
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
             .build()
             .map_err(|e| format!("Error creando cliente HTTP de investigacion: {e}"))?;
 
@@ -390,17 +838,226 @@ impl ResearchFetcher {
         self.yt_dlp.is_some()
     }
 
-    /// Domain-agnostic web discovery used by Core v3.5 (works for Hardware, Code, Anatomy, Art, etc.).
+    /// Sends a GET request with short exponential backoff on transient 429 / 5xx / connect / timeout errors
+    /// and returns exact diagnostic details on failure.
+    fn send_get_with_backoff(
+        &self,
+        url: &str,
+        query_params: &[(&str, &str)],
+        max_attempts: usize,
+    ) -> Result<Response, String> {
+        let attempts = max_attempts.max(1);
+        let mut last_err = String::new();
+        for attempt in 0..attempts {
+            let mut req = self.client.get(url);
+            if !query_params.is_empty() {
+                req = req.query(query_params);
+            }
+            match req.send() {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        return Ok(resp);
+                    }
+                    last_err = format!("HTTP {} en '{url}'", status.as_u16());
+                    let retryable = status.as_u16() == 429 || status.is_server_error();
+                    if retryable && attempt + 1 < attempts {
+                        let backoff_ms = 300u64 * (1u64 << attempt);
+                        thread::sleep(Duration::from_millis(backoff_ms));
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(err) => {
+                    last_err = format!("HTTP fallo en '{url}' ({})", describe_reqwest_error(&err));
+                    let retryable = err.is_timeout() || err.is_connect();
+                    if retryable && attempt + 1 < attempts {
+                        let backoff_ms = 300u64 * (1u64 << attempt);
+                        thread::sleep(Duration::from_millis(backoff_ms));
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Domain-agnostic web discovery with query trimming (<=6 unique words) and real open API fallbacks:
+    /// 1. DuckDuckGo HTML
+    /// 2. Wikipedia Open Search API (`es.wikipedia.org` + `en.wikipedia.org`)
+    /// 3. DuckDuckGo Instant Answer JSON API (`api.duckduckgo.com`)
+    /// 4. Official Domain Docs (`docs.blender.org` / `doc.rust-lang.org`)
     pub fn discover_general_page(&self, query: &str) -> Result<StudyMaterial, String> {
-        let urls = self.search_duckduckgo(query)?;
-        let mut last_err = format!("Sin resultados web para '{query}'");
-        for url in urls.into_iter().take(4) {
-            if !self.verify_url_reachable(&url) {
+        self.discover_general_page_for(query, "")
+    }
+
+    pub fn discover_general_page_for(
+        &self,
+        topic: &str,
+        subtopic: &str,
+    ) -> Result<StudyMaterial, String> {
+        let trimmed = normalize_and_trim_search_query(topic, subtopic, 6);
+        if trimmed.is_empty() {
+            return Err("Query de busqueda vacia tras normalizacion".to_string());
+        }
+
+        let ddg_html = |q: &str| -> Result<StudyMaterial, String> {
+            let urls = self.search_duckduckgo(q)?;
+            let mut last_err = format!("Sin resultados web DDG HTML para '{q}'");
+            for url in urls.into_iter().take(3) {
+                if !self.verify_url_reachable(&url) {
+                    continue;
+                }
+                match self.download_and_parse_page(&url, "web", false) {
+                    Ok(mat) if is_web_material_relevant_for_topic(&mat, topic, subtopic) => {
+                        return Ok(mat);
+                    }
+                    Ok(mat) => {
+                        last_err = format!(
+                            "Pagina descartada ({} bytes, sin relevancia para '{topic}/{subtopic}') en '{url}'",
+                            mat.text.trim().len()
+                        );
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        };
+        let wiki_api = |q: &str| -> Result<StudyMaterial, String> {
+            self.search_wikipedia_api(q, topic, subtopic)
+        };
+        let ddg_ia =
+            |q: &str| -> Result<StudyMaterial, String> { self.search_duckduckgo_instant_api(q) };
+        let official_docs = |_q: &str| -> Result<StudyMaterial, String> {
+            self.fetch_official_domain_docs(topic, subtopic)
+        };
+
+        let providers: [(&str, WebSourceProvider<'_>); 4] = [
+            ("duckduckgo_html", &ddg_html),
+            ("wikipedia_api", &wiki_api),
+            ("ddg_instant_api", &ddg_ia),
+            ("official_docs", &official_docs),
+        ];
+        discover_with_fallback_providers_checked(&trimmed, topic, subtopic, &providers)
+    }
+
+    fn search_wikipedia_api(
+        &self,
+        query: &str,
+        topic: &str,
+        subtopic: &str,
+    ) -> Result<StudyMaterial, String> {
+        let mut last_err = format!("Wikipedia sin resultados para '{query}'");
+        // Try Spanish first, then English (or shorter 3-word sub-query if needed)
+        let short_q: String = query.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+        let attempts = [("es", query), ("en", query), ("es", short_q.as_str()), ("en", short_q.as_str())];
+        let mut tried = HashSet::new();
+
+        for (lang, q) in attempts {
+            if q.is_empty() || !tried.insert((lang, q.to_string())) {
                 continue;
             }
-            match self.download_and_parse_page(&url, "web", false) {
-                Ok(mat) if mat.text.len() >= 120 => return Ok(mat),
-                Ok(_) => last_err = format!("Contenido demasiado corto en '{url}'"),
+            let api_url = format!("https://{lang}.wikipedia.org/w/api.php");
+            let resp = match self.send_get_with_backoff(
+                &api_url,
+                &[
+                    ("action", "query"),
+                    ("list", "search"),
+                    ("srsearch", q),
+                    ("srlimit", "3"),
+                    ("utf8", "1"),
+                    ("format", "json"),
+                ],
+                2,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+            let body = match resp.text() {
+                Ok(b) => b,
+                Err(e) => {
+                    last_err = format!("Error leyendo JSON Wikipedia ({lang}): {e}");
+                    continue;
+                }
+            };
+            let hits = parse_wikipedia_search_page_ids(&body);
+            for (page_id, _title) in hits.into_iter().take(2) {
+                let pid_str = page_id.to_string();
+                let ext_resp = match self.send_get_with_backoff(
+                    &api_url,
+                    &[
+                        ("action", "query"),
+                        ("prop", "extracts"),
+                        ("exintro", "1"),
+                        ("explaintext", "1"),
+                        ("pageids", &pid_str),
+                        ("format", "json"),
+                    ],
+                    2,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = e;
+                        continue;
+                    }
+                };
+                if let Ok(ext_body) = ext_resp.text() {
+                    if let Some(mat) = parse_wikipedia_extract_json(&ext_body, lang) {
+                        if is_web_material_relevant_for_topic(&mat, topic, subtopic) {
+                            return Ok(mat);
+                        }
+                        last_err = format!(
+                            "Extracto Wikipedia irrelevante para '{topic}/{subtopic}' ({})",
+                            mat.title
+                        );
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn search_duckduckgo_instant_api(&self, query: &str) -> Result<StudyMaterial, String> {
+        let resp = self.send_get_with_backoff(
+            "https://api.duckduckgo.com/",
+            &[
+                ("q", query),
+                ("format", "json"),
+                ("no_html", "1"),
+                ("skip_disambig", "1"),
+            ],
+            2,
+        )?;
+        let body = resp
+            .text()
+            .map_err(|e| format!("Error leyendo JSON DuckDuckGo Instant Answer: {e}"))?;
+        parse_ddg_instant_json(&body, query)
+            .ok_or_else(|| format!("DuckDuckGo Instant Answer vacio para '{query}'"))
+    }
+
+    fn fetch_official_domain_docs(&self, topic: &str, subtopic: &str) -> Result<StudyMaterial, String> {
+        let urls = official_doc_urls_for(topic, subtopic);
+        if urls.is_empty() {
+            return Err(format!(
+                "Sin URL oficial directa configurada para '{topic}/{subtopic}'"
+            ));
+        }
+        let mut last_err = "Sin respuesta de documentacion oficial".to_string();
+        for url in urls {
+            match self.download_and_parse_page(url, "official_doc", false) {
+                Ok(mat) if is_web_material_relevant_for_topic(&mat, topic, subtopic) => {
+                    return Ok(mat);
+                }
+                Ok(mat) => {
+                    last_err = format!(
+                        "Documentacion oficial descartada ({} bytes, sin relevancia) en '{url}'",
+                        mat.text.trim().len()
+                    );
+                }
                 Err(e) => last_err = e,
             }
         }
@@ -592,16 +1249,11 @@ impl ResearchFetcher {
     }
 
     fn search_duckduckgo(&self, query: &str) -> Result<Vec<String>, String> {
+        let trimmed = normalize_and_trim_search_query(query, "", 7);
+        let q = if trimmed.is_empty() { query } else { &trimmed };
         let resp = self
-            .client
-            .get("https://html.duckduckgo.com/html/")
-            .query(&[("q", query)])
-            .send()
-            .map_err(|e| format!("Error buscando en web '{query}': {e}"))?;
-
-        if !resp.status().is_success() {
-            return Err(format!("Busqueda web devolvio HTTP {}", resp.status()));
-        }
+            .send_get_with_backoff("https://html.duckduckgo.com/html/", &[("q", q)], 2)
+            .map_err(|e| format!("Error buscando en DuckDuckGo HTML '{q}': {e}"))?;
         let body = resp
             .text()
             .map_err(|e| format!("Error leyendo resultados web: {e}"))?;
@@ -1299,5 +1951,249 @@ mod tests {
             imgs,
             vec!["https://docs.blender.org/manual/en/latest/modeling/_images/extrude.png"]
         );
+    }
+
+    #[test]
+    fn regression_v364_query_normalizes_to_max_7_unique_tokens_and_uses_real_fallback_without_simulation() {
+        // 1. Exact bloated/repeated query from logs/doto_v35.log -> <= 7 unique non-stopword tokens
+        let q = normalize_and_trim_search_query(
+            "anatomia 3d proporciones cuerpo anime estilizado blender",
+            "proporciones y canon technical documentation proporciones",
+            6,
+        );
+        let words: Vec<&str> = q.split_whitespace().collect();
+        assert!(
+            words.len() >= 4 && words.len() <= 7,
+            "La query debe tener <= 7 tokens utiles, obtuvo {} ('{q}')",
+            words.len()
+        );
+        let unique: HashSet<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+        assert_eq!(
+            unique.len(),
+            words.len(),
+            "No debe haber palabras duplicadas en '{q}'"
+        );
+        assert!(q.contains("blender"));
+        assert!(q.contains("proporciones"));
+        assert!(q.contains("canon"));
+        assert!(!q.contains("documentation"));
+
+        // 2. When DuckDuckGo fails with network timeout, fallback chain invokes Wikipedia API parser
+        let ddg_fail = |_q: &str| -> Result<StudyMaterial, String> {
+            Err("HTTP fallo (is_timeout=true is_connect=true status=None)".to_string())
+        };
+        let wiki_real_json_parser = |_q: &str| -> Result<StudyMaterial, String> {
+            let api_json = r#"{"query":{"pages":{"12345":{"title":"Canon de proporciones humanas","extract":"El canon artistico de proporciones humanas establece la relacion entre la altura de la cabeza y el cuerpo completo (entre 6 y 8 cabezas segun estilo realista o anime estilizado) para escultura y modelado 3D."}}}}"#;
+            parse_wikipedia_extract_json(api_json, "es")
+                .ok_or_else(|| "extracto vacio".to_string())
+        };
+        let providers: [(&str, WebSourceProvider<'_>); 2] = [
+            ("duckduckgo_html", &ddg_fail),
+            ("wikipedia_api", &wiki_real_json_parser),
+        ];
+        let mat = discover_with_fallback_providers(&q, &providers)
+            .expect("Debe caer al proveedor de respaldo real (Wikipedia API) ante fallo de DDG");
+        assert_eq!(mat.kind, "wikipedia_api");
+        assert!(mat.text.contains("proporciones humanas"));
+
+        // 3. If ALL real providers fail -> MUST return Err (ZERO simulated/fabricated data!)
+        let wiki_fail = |_q: &str| -> Result<StudyMaterial, String> {
+            Err("HTTP 503 Service Unavailable".to_string())
+        };
+        let all_fail: [(&str, WebSourceProvider<'_>); 2] = [
+            ("duckduckgo_html", &ddg_fail),
+            ("wikipedia_api", &wiki_fail),
+        ];
+        let err = discover_with_fallback_providers(&q, &all_fail)
+            .expect_err("Si todas las fuentes reales fallan, nunca debe inventar datos simulados");
+        assert!(err.contains("is_timeout=true"));
+        assert!(err.contains("503"));
+    }
+
+    #[test]
+    fn regression_v365_web_response_99_bytes_below_120_continues_to_next_fallback_provider() {
+        assert_eq!(MIN_WEB_CONTENT_BYTES, 120);
+
+        // Provider 1 returns exactly 99 bytes (< MIN_WEB_CONTENT_BYTES = 120) -> MUST NOT stop fallback!
+        let short_99_bytes = "A".repeat(99);
+        assert_eq!(short_99_bytes.len(), 99);
+        let provider_short = |_q: &str| -> Result<StudyMaterial, String> {
+            Ok(StudyMaterial {
+                source_id: "ddg:short".into(),
+                url_or_path: "https://example.test/short".into(),
+                title: "Short snippet".into(),
+                kind: "duckduckgo_html".into(),
+                text: short_99_bytes.clone(),
+                images: vec![],
+            })
+        };
+
+        // Provider 2 returns valid >= 120 bytes technical content -> MUST be reached and returned!
+        let valid_text = "Blender proportional anatomy and edge loop topology rely on clean quad flow around cranial landmarks, brow ridges, jaw curves, and joint deformations for reliable rigging.";
+        assert!(valid_text.len() >= MIN_WEB_CONTENT_BYTES);
+        let provider_full = |_q: &str| -> Result<StudyMaterial, String> {
+            Ok(StudyMaterial {
+                source_id: "wiki:es:999".into(),
+                url_or_path: "https://es.wikipedia.org/?curid=999".into(),
+                title: "Proporciones y topologia".into(),
+                kind: "wikipedia_api".into(),
+                text: valid_text.to_string(),
+                images: vec![],
+            })
+        };
+
+        let providers: [(&str, WebSourceProvider<'_>); 2] = [
+            ("short_99_provider", &provider_short),
+            ("full_fallback_provider", &provider_full),
+        ];
+
+        let chosen = discover_with_fallback_providers("blender proporciones anatomia", &providers)
+            .expect("Debe rechazar respuesta de 99 bytes (< 120) y pasar al siguiente proveedor");
+        assert_eq!(chosen.kind, "wikipedia_api");
+        assert!(chosen.text.len() >= MIN_WEB_CONTENT_BYTES);
+    }
+
+    #[test]
+    fn regression_v366_irrelevant_212_byte_page_is_discarded_inside_fallback_and_advances_to_provider_2() {
+        // Provider 1 returns a 212-byte irrelevant cookie/navigation boilerplate page (>= 120 bytes, 0 domain hits)
+        let irrelevant_212 = "Accept all cookies to browse our weather forecast, kitchen recipes, soccer scores, travel deals, cinema tickets, sign in, privacy policy, terms of service, newsletter signup, contact us, sitemap, copyright notice";
+        assert_eq!(irrelevant_212.len(), 212);
+        let provider_irrelevant = |_q: &str| -> Result<StudyMaterial, String> {
+            Ok(StudyMaterial {
+                source_id: "ddg:irrelevant_212".into(),
+                url_or_path: "https://example.test/cookies".into(),
+                title: "Welcome Cookie Banner".into(),
+                kind: "duckduckgo_html".into(),
+                text: irrelevant_212.to_string(),
+                images: vec![],
+            })
+        };
+
+        // Provider 2 returns relevant content matching the requested topic/subtopic
+        let relevant_text = "In Blender 3D character clothing modeling, a pleated skirt (falda plisada) is extracted from the hips_pelvis vertex group with clean boundary smoothing, Solidify thickness, and Subdivision Surface finishing.";
+        let provider_relevant = |_q: &str| -> Result<StudyMaterial, String> {
+            Ok(StudyMaterial {
+                source_id: "wiki:blender_skirt".into(),
+                url_or_path: "https://docs.blender.org/manual/en/latest/modeling/meshes/index.html".into(),
+                title: "Blender Pleated Skirt Modeling".into(),
+                kind: "official_docs".into(),
+                text: relevant_text.to_string(),
+                images: vec![],
+            })
+        };
+
+        let providers: [(&str, WebSourceProvider<'_>); 2] = [
+            ("irrelevant_212_provider", &provider_irrelevant),
+            ("relevant_fallback_provider", &provider_relevant),
+        ];
+
+        let chosen = discover_with_fallback_providers_checked(
+            "blender falda plisada",
+            "falda en blender",
+            "falda plisada",
+            &providers,
+        )
+        .expect("Debe descartar la pagina irrelevante de 212 bytes y avanzar al proveedor 2");
+        assert_eq!(chosen.kind, "official_docs");
+        assert!(chosen.text.contains("falda plisada"));
+    }
+
+    #[test]
+    fn regression_v366_irrelevant_page_with_matching_title_does_not_stop_fallback() {
+        // Provider 1 has the EXACT searched keywords in `title` (and even an echoed title line),
+        // while the actual page body is 100% irrelevant boilerplate -> MUST NOT stop fallback!
+        let irrelevant_body = "Accept all cookies to browse our weather forecast, kitchen recipes, soccer scores, travel deals, cinema tickets, sign in, privacy policy, terms of service, newsletter signup, contact us, sitemap";
+        let provider_title_bait = |_q: &str| -> Result<StudyMaterial, String> {
+            Ok(StudyMaterial {
+                source_id: "ddg:title_bait".into(),
+                url_or_path: "https://example.test/title-bait".into(),
+                title: "Historia de Europa".into(),
+                kind: "duckduckgo_html".into(),
+                text: irrelevant_body.to_string(),
+                images: vec![],
+            })
+        };
+
+        let provider_title_echo_bait = |_q: &str| -> Result<StudyMaterial, String> {
+            Ok(StudyMaterial {
+                source_id: "ddg:title_echo".into(),
+                url_or_path: "https://example.test/title-echo".into(),
+                title: "Historia de Europa".into(),
+                kind: "duckduckgo_html".into(),
+                text: format!("Historia de Europa\n{irrelevant_body}"),
+                images: vec![],
+            })
+        };
+
+        let relevant_body = "La historia de Europa abarca desde la antiguedad clasica grecorromana y la Edad Media feudal hasta el Renacimiento, la Ilustracion y la integracion europea contemporanea.";
+        let provider_real = |_q: &str| -> Result<StudyMaterial, String> {
+            Ok(StudyMaterial {
+                source_id: "wiki:es:europa".into(),
+                url_or_path: "https://es.wikipedia.org/wiki/Historia_de_Europa".into(),
+                title: "Historia de Europa".into(),
+                kind: "wikipedia_api".into(),
+                text: relevant_body.to_string(),
+                images: vec![],
+            })
+        };
+
+        let providers: [(&str, WebSourceProvider<'_>); 3] = [
+            ("title_bait_provider", &provider_title_bait),
+            ("title_echo_provider", &provider_title_echo_bait),
+            ("wikipedia_provider", &provider_real),
+        ];
+
+        let chosen = discover_with_fallback_providers_checked(
+            "historia europa",
+            "historia de Europa",
+            "fundamentos de historia de Europa",
+            &providers,
+        )
+        .expect("Debe descartar paginas irrelevantes aunque el titulo contenga la palabra buscada");
+        assert_eq!(chosen.kind, "wikipedia_api");
+        assert!(chosen.text.contains("antiguedad"));
+    }
+
+    #[test]
+    fn regression_audit_title_plus_single_generic_word_smoothie_page_advances_fallback() {
+        // Provider 1 has the exact searched title AND incidentally mentions "blender" once in a smoothie recipe
+        let smoothie_body = "Use your kitchen blender to make strawberry smoothies, banana milkshakes, iced coffee, vegetable soups, and daily breakfast drinks at home with stainless steel blades.";
+        let provider_smoothie = |_q: &str| -> Result<StudyMaterial, String> {
+            Ok(StudyMaterial {
+                source_id: "ddg:smoothie".into(),
+                url_or_path: "https://example.test/smoothie".into(),
+                title: "Falda en Blender".into(),
+                kind: "duckduckgo_html".into(),
+                text: smoothie_body.to_string(),
+                images: vec![],
+            })
+        };
+
+        let real_skirt_body = "In Blender 3D garment modeling, a pleated skirt (falda plisada) uses Shrinkwrap over the hips_pelvis mesh, clean boundary smoothing, and Solidify thickness.";
+        let provider_real = |_q: &str| -> Result<StudyMaterial, String> {
+            Ok(StudyMaterial {
+                source_id: "docs:skirt".into(),
+                url_or_path: "https://docs.blender.org/manual/modeling/garments".into(),
+                title: "Blender Garments".into(),
+                kind: "official_docs".into(),
+                text: real_skirt_body.to_string(),
+                images: vec![],
+            })
+        };
+
+        let providers: [(&str, WebSourceProvider<'_>); 2] = [
+            ("smoothie_bait", &provider_smoothie),
+            ("real_docs", &provider_real),
+        ];
+
+        let chosen = discover_with_fallback_providers_checked(
+            "blender falda plisada",
+            "falda en Blender",
+            "falda plisada",
+            &providers,
+        )
+        .expect("Receta de licuadora con titulo coincidente debe descartarse y avanzar al proveedor 2");
+        assert_eq!(chosen.kind, "official_docs");
+        assert!(chosen.text.contains("falda plisada"));
     }
 }

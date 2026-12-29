@@ -16,6 +16,7 @@ pub mod engine_v35;
 pub mod imaginator;
 pub mod logger;
 pub mod mind;
+pub mod motor_3d;
 pub mod senses;
 
 use serde::{Deserialize, Serialize};
@@ -26,8 +27,11 @@ pub use crate::discovery;
 pub use crate::hands::KillSwitch;
 pub use crate::knowledge::{self, write_json_atomic};
 
-/// Version tag of the shared domain-agnostic Core substrate.
-pub const CORE_VERSION: &str = "Core.3.6.3-lab";
+/// Central authoritative version constant for Doto (used across CLI, logs, and exported artifacts).
+pub const DOTO_VERSION: &str = "Core.3.9.7-lab";
+
+/// Version tag of the shared domain-agnostic Core substrate (alias of [`DOTO_VERSION`]).
+pub const CORE_VERSION: &str = DOTO_VERSION;
 
 /// Domain-agnostic binary self-critique verdict shared across all Doto branches (`V.Art`, `V.Pro.0`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

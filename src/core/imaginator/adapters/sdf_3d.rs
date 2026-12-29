@@ -645,7 +645,8 @@ impl DomainAdapter for Sdf3dAdapter {
         let mut obj = String::with_capacity(verts.len() * 48 + tris.len() * 32);
         let _ = writeln!(
             obj,
-            "# Doto Core.3.6.3-lab Imaginator SDF 3D Procedural Mesh"
+            "# Doto {} Imaginator SDF 3D Procedural Mesh",
+            crate::core::DOTO_VERSION
         );
         let _ = writeln!(
             obj,

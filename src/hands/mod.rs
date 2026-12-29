@@ -104,6 +104,10 @@ impl KillSwitch {
         self.stopped.store(true, Ordering::SeqCst);
     }
 
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stopped)
+    }
+
     pub fn reset(&self) {
         self.stopped.store(false, Ordering::SeqCst);
     }

@@ -10,14 +10,145 @@ pub use causal_graph::{
     SubtopicProgress, TopicProgress,
 };
 
+/// Whole-word / phrase boundary matcher on normalized lowercase alphanumeric tokens.
+/// Prevents substring collisions like `"ropa"` inside `"europa"` or `"capa"` inside `"capacidad"`.
+pub fn contains_word_or_phrase(normalized_text: &str, needle: &str) -> bool {
+    let text_tokens: Vec<&str> = normalized_text
+        .split(|c: char| !c.is_alphanumeric() && c != '+' && c != '#')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let needle_tokens: Vec<&str> = needle
+        .split(|c: char| !c.is_alphanumeric() && c != '+' && c != '#')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if needle_tokens.is_empty() || needle_tokens.len() > text_tokens.len() {
+        return false;
+    }
+    if needle_tokens.len() == 1 {
+        let target = needle_tokens[0];
+        return text_tokens.contains(&target);
+    }
+    text_tokens
+        .windows(needle_tokens.len())
+        .any(|win| win == needle_tokens.as_slice())
+}
+
+fn any_word_or_phrase(normalized_text: &str, needles: &[&str]) -> bool {
+    needles
+        .iter()
+        .any(|kw| contains_word_or_phrase(normalized_text, kw))
+}
+
 /// Deterministically decomposes ANY natural-language learning goal (Art, Code, Hardware,
-/// Anatomy, Math, etc.) into structured `(topic_name, subtopics)` without calling any LLM.
+/// Anatomy, Math, History, etc.) into structured `(topic_name, subtopics)` without calling any LLM.
 pub fn decompose_topic_deterministically(raw_goal: &str) -> (String, Vec<String>) {
     let cleaned = strip_learning_prefix(raw_goal);
     let key = normalize_key(&cleaned);
 
+    // Networking & systems MUST be checked BEFORE generic 3D/Blender so `"topologia de redes"`
+    // is NEVER confused with 3D mesh topology!
+    if any_word_or_phrase(
+        &key,
+        &[
+            "redes",
+            "red de computadoras",
+            "network",
+            "networking",
+            "tcp",
+            "udp",
+            "routing",
+            "enrutamiento",
+            "protocolo",
+            "protocolos",
+            "linux",
+            "sistemas",
+            "sistemas operativos",
+        ],
+    ) {
+        return (
+            cleaned,
+            vec![
+                "arquitectura y topologias de red".to_string(),
+                "protocolos tcp/ip y enrutamiento".to_string(),
+                "diagnostico y seguridad de red".to_string(),
+            ],
+        );
+    }
+
+    // Humanities, history, geography, sciences & general non-3D topics MUST NOT be captured
+    // by 3D/garment heuristics (e.g. `"historia de europa"` MUST NEVER trigger `"ropa"`!).
+    let is_explicit_3d = any_word_or_phrase(&key, &["blender", "3d", "modelado 3d"]);
+    if !is_explicit_3d
+        && any_word_or_phrase(
+            &key,
+            &[
+                "historia",
+                "edad media",
+                "renacimiento",
+                "guerra",
+                "imperio",
+                "civilizacion",
+                "cultura",
+                "geografia",
+                "europa",
+                "america",
+                "asia",
+                "africa",
+                "literatura",
+                "filosofia",
+                "economia",
+                "finanzas",
+                "derecho",
+                "politica",
+                "biologia",
+                "quimica",
+                "fisica",
+                "astronomia",
+                "medicina",
+                "salud",
+                "nutricion",
+                "cocina",
+                "gastronomia",
+                "deporte",
+                "futbol",
+                "ajedrez",
+                "teatro",
+                "cine",
+                "moda",
+                "musica",
+                "psicologia",
+                "sociologia",
+                "matematicas",
+                "matematica",
+                "algebra",
+                "calculo",
+                "opengl",
+                "webgl",
+                "vulkan",
+                "directx",
+                "glsl",
+                "hlsl",
+                "unity",
+                "unreal",
+                "godot",
+                "css",
+                "html",
+            ],
+        )
+    {
+        let base = cleaned.clone();
+        return (
+            cleaned,
+            vec![
+                format!("fundamentos de {base}"),
+                format!("practica guiada de {base}"),
+                format!("diagnostico y fallos en {base}"),
+            ],
+        );
+    }
+
     // Well-structured starter subtopic maps for common domains (extensible dynamically during study)
-    if key.contains("hardware") || key.contains("pc") || key.contains("computadora") {
+    if any_word_or_phrase(&key, &["hardware", "pc", "computadora", "computadoras"]) {
         return (
             if cleaned.is_empty() {
                 "hardware de pc".to_string()
@@ -32,7 +163,56 @@ pub fn decompose_topic_deterministically(raw_goal: &str) -> (String, Vec<String>
             ],
         );
     }
-    if key.contains("anatomia") || key.contains("cuerpo humano") || key.contains("rostro") {
+
+    // Explicit 3D garment / clothing routing using strict whole-word boundaries
+    // (checked BEFORE generic Blender so `aprende falda en Blender` stays focused on garments
+    // while `"europa"` NEVER matches `"ropa"`!)
+    let is_garment_goal = any_word_or_phrase(
+        &key,
+        &[
+            "falda",
+            "faldas",
+            "skirt",
+            "skirts",
+            "camiseta",
+            "camisetas",
+            "pantalon",
+            "pantalones",
+            "vestido",
+            "vestidos",
+            "capa",
+            "capas",
+            "ropa",
+            "armadura",
+            "armaduras",
+            "vestuario",
+            "prenda",
+            "prendas",
+            "garment",
+            "garments",
+        ],
+    );
+    if is_garment_goal {
+        if any_word_or_phrase(&key, &["falda", "faldas", "skirt", "skirts"]) {
+            return (
+                cleaned,
+                vec![
+                    "falda plisada y patron base".to_string(),
+                    "pliegues y caida de falda".to_string(),
+                    "ajuste y grosor de prenda".to_string(),
+                ],
+            );
+        }
+        return (
+            cleaned,
+            vec![
+                "prenda principal y patron base".to_string(),
+                "falda plisada y vuelo".to_string(),
+                "capa y acabados de vestuario".to_string(),
+            ],
+        );
+    }
+    if any_word_or_phrase(&key, &["anatomia", "cuerpo humano", "rostro", "craneo"]) {
         return (
             cleaned,
             vec![
@@ -43,7 +223,7 @@ pub fn decompose_topic_deterministically(raw_goal: &str) -> (String, Vec<String>
             ],
         );
     }
-    if key.contains("blender") || key.contains("modelado 3d") || key.contains("escultura") {
+    if any_word_or_phrase(&key, &["blender", "modelado 3d", "escultura", "sculpt"]) {
         return (
             cleaned,
             vec![
@@ -54,7 +234,7 @@ pub fn decompose_topic_deterministically(raw_goal: &str) -> (String, Vec<String>
             ],
         );
     }
-    if key.contains("rust") || key.contains("programacion") || key.contains("codigo") || key.contains("code") {
+    if any_word_or_phrase(&key, &["rust", "programacion", "codigo", "code"]) {
         return (
             cleaned,
             vec![
@@ -62,16 +242,6 @@ pub fn decompose_topic_deterministically(raw_goal: &str) -> (String, Vec<String>
                 "tipos traits y errores".to_string(),
                 "concurrencia y rendimiento".to_string(),
                 "pruebas y arquitectura".to_string(),
-            ],
-        );
-    }
-    if key.contains("redes") || key.contains("linux") || key.contains("sistemas") {
-        return (
-            cleaned,
-            vec![
-                "arquitectura y procesos".to_string(),
-                "red y protocolos".to_string(),
-                "diagnostico y seguridad".to_string(),
             ],
         );
     }

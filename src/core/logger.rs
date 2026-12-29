@@ -17,6 +17,24 @@ static LOG_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 pub const DEFAULT_LOG_PATH: &str = "logs/doto_v35.log";
 
+// A UI session owns its own lab journal. Do not redirect the global logger of
+// concurrent production jobs, or append any UI diagnostics to their log.
+thread_local! {
+    static LAB_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct LabScope(bool, std::marker::PhantomData<std::rc::Rc<()>>);
+
+pub(crate) fn lab_scope() -> LabScope {
+    LabScope(LAB_ONLY.replace(true), std::marker::PhantomData)
+}
+
+impl Drop for LabScope {
+    fn drop(&mut self) {
+        LAB_ONLY.set(self.0);
+    }
+}
+
 pub fn set_verbose(enabled: bool) {
     VERBOSE_ENABLED.store(enabled, Ordering::SeqCst);
 }
@@ -52,6 +70,12 @@ pub fn log_error(component: &str, message: &str) {
 }
 
 fn write_record(level: &str, component: &str, message: &str) {
+    if LAB_ONLY.get() {
+        if is_verbose() {
+            eprintln!("[{level}] [{component}] {message}");
+        }
+        return;
+    }
     let path = current_log_path();
     let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
     let line = format!("[{ts}] [{level}] [{component}] {message}\n");

@@ -11,6 +11,7 @@ Character-agnostic studio pipeline:
   - Objective bmesh technical production metrics (triangles, non-manifold edges, flipped normals, height)
 """
 
+import copy
 import json
 import math
 import os
@@ -32,7 +33,72 @@ _CMD_QUEUE = queue.Queue()
 _CHECKPOINTS = {}
 _LAST_ANCHORS = {}
 _BODY_LANDMARKS = {}
+_SANDBOX_PREFIX = "DotoSandbox_"
+_SANDBOX_STATE = {
+    "active": False,
+    "scene_name": None,
+    "sandbox_scene_ptr": None,
+    "original_scene": None,
+    "original_scenes": set(),
+    "original_objects": set(),
+    "original_materials": set(),
+    "original_worlds": set(),
+    "original_meshes": set(),
+    "original_curves": set(),
+    "original_lights": set(),
+    "original_armatures": set(),
+    "original_images": set(),
+    "saved_anchors": {},
+    "saved_landmarks": {},
+    "saved_checkpoints": {},
+}
 _SERVER_STARTED = False
+
+
+def _is_sandbox_active():
+    return bool(_SANDBOX_STATE["active"])
+
+
+def _sb_obj_name(name):
+    s = str(name)
+    if _is_sandbox_active() and not s.startswith(_SANDBOX_PREFIX):
+        return f"{_SANDBOX_PREFIX}{s}"
+    return s
+
+
+def _sb_mat_name(name):
+    s = str(name)
+    if _is_sandbox_active() and not s.startswith(_SANDBOX_PREFIX):
+        return f"{_SANDBOX_PREFIX}{s}"
+    return s
+
+
+def _strip_sb_prefix(name):
+    s = str(name)
+    return s[len(_SANDBOX_PREFIX):] if s.startswith(_SANDBOX_PREFIX) else s
+
+
+def _is_protected_user_obj(obj):
+    if obj is None or not _is_sandbox_active():
+        return False
+    return obj.as_pointer() in _SANDBOX_STATE["original_objects"]
+
+
+def _scene_objects():
+    scene = bpy.context.scene
+    if scene is None:
+        return []
+    return [o for o in list(scene.objects) if not _is_protected_user_obj(o)]
+
+
+def _get_or_create_material(name):
+    mname = _sb_mat_name(name)
+    if _is_sandbox_active():
+        existing = bpy.data.materials.get(mname)
+        if existing is not None and existing.as_pointer() not in _SANDBOX_STATE["original_materials"]:
+            return existing
+        return bpy.data.materials.new(name=mname)
+    return bpy.data.materials.get(mname) or bpy.data.materials.new(name=mname)
 
 
 def _clamp(val, lo, hi):
@@ -109,10 +175,30 @@ def _world_bbox(obj):
 
 
 def _get_object(name):
-    obj = bpy.data.objects.get(name)
-    if obj is None:
-        raise ValueError(f"Objeto '{name}' no existe en la escena.")
-    return obj
+    scene = bpy.context.scene
+    if scene is not None:
+        sb = _sb_obj_name(name)
+        for cand in (sb, name):
+            obj = scene.objects.get(cand)
+            if obj is not None and not _is_protected_user_obj(obj):
+                return obj
+    if not _is_sandbox_active():
+        obj = bpy.data.objects.get(name)
+        if obj is not None:
+            return obj
+    raise ValueError(f"Objeto '{name}' no existe en la escena.")
+
+
+def _find_scene_object_optional(name):
+    scene = bpy.context.scene
+    if scene is not None:
+        for cand in (_sb_obj_name(name), name):
+            obj = scene.objects.get(cand)
+            if obj is not None and not _is_protected_user_obj(obj):
+                return obj
+    if not _is_sandbox_active():
+        return bpy.data.objects.get(name)
+    return None
 
 
 def _set_smooth(obj, smooth=True):
@@ -124,10 +210,30 @@ def _set_smooth(obj, smooth=True):
     obj.data.update()
 
 
+def _unlink_and_remove_if_orphan(obj, scene):
+    if obj is None or _is_protected_user_obj(obj):
+        return
+    if scene is not None:
+        for col in list(obj.users_collection):
+            if col == scene.collection or col.name in scene.collection.children:
+                col.objects.unlink(obj)
+    if obj.users == 0:
+        bpy.data.objects.remove(obj, do_unlink=True)
+
+
 def _remove_if_exists(name):
-    old = bpy.data.objects.get(name)
+    scene = bpy.context.scene
+    if _is_sandbox_active():
+        if scene is None:
+            return
+        for cand in (_sb_obj_name(name), name):
+            old = scene.objects.get(cand)
+            if old is not None and not _is_protected_user_obj(old):
+                _unlink_and_remove_if_orphan(old, scene)
+        return
+    old = (scene.objects.get(name) if scene else None) or bpy.data.objects.get(name)
     if old is not None:
-        bpy.data.objects.remove(old, do_unlink=True)
+        _unlink_and_remove_if_orphan(old, scene)
 
 
 def _select_only(obj):
@@ -138,13 +244,14 @@ def _select_only(obj):
 
 
 def _create_mesh_object(name, bm, group=None, subsurf_levels=1, no_outline=False):
-    _remove_if_exists(name)
-    mesh = bpy.data.meshes.new(name)
+    real_name = _sb_obj_name(name)
+    _remove_if_exists(real_name)
+    mesh = bpy.data.meshes.new(real_name)
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.normal_update()
     bm.to_mesh(mesh)
     bm.free()
-    obj = bpy.data.objects.new(name, mesh)
+    obj = bpy.data.objects.new(real_name, mesh)
     bpy.context.scene.collection.objects.link(obj)
     _set_smooth(obj, True)
     if group:
@@ -283,10 +390,10 @@ def _compute_technical_metrics():
     gmin_z = None
     gmax_z = None
 
-    for obj in bpy.data.objects:
+    for obj in _scene_objects():
         if obj.type not in ("MESH", "CURVE") or obj.hide_viewport:
             continue
-        if obj.name.startswith("DotoProfile_"):
+        if _strip_sb_prefix(obj.name).startswith("DotoProfile_"):
             continue
         bmin, bmax = _world_bbox(obj)
         gmin_z = bmin[2] if gmin_z is None else min(gmin_z, bmin[2])
@@ -350,17 +457,50 @@ def _op_ping(_params):
     }
 
 
+def _collect_shader_info(obj):
+    shader_nodes = []
+    has_custom_shader = False
+    if not hasattr(obj.data, "materials") or not obj.data:
+        return shader_nodes, has_custom_shader
+    for mat in obj.data.materials:
+        if mat is None:
+            continue
+        mname = _strip_sb_prefix(mat.name)
+        is_default = mname.lower() in ("material", "dots", "default")
+        nt = getattr(mat, "node_tree", None)
+        if nt is not None and getattr(mat, "use_nodes", True):
+            for n in nt.nodes:
+                nid = str(getattr(n, "bl_idname", ""))
+                if nid and nid not in shader_nodes:
+                    shader_nodes.append(nid)
+            has_real_bsdf = any(
+                nid in (
+                    "ShaderNodeBsdfPrincipled",
+                    "ShaderNodeShaderToRGB",
+                    "ShaderNodeValToRGB",
+                    "ShaderNodeBsdfDiffuse",
+                    "ShaderNodeEmission",
+                )
+                for nid in shader_nodes
+            )
+            if not is_default and has_real_bsdf and len(nt.links) > 0:
+                has_custom_shader = True
+    shader_nodes.sort()
+    return shader_nodes, has_custom_shader
+
+
 def _op_get_scene_state(_params):
     bpy.context.view_layer.update()
     objs = []
-    for obj in bpy.data.objects:
+    for obj in _scene_objects():
         if obj.type in ("CAMERA", "LIGHT") or obj.hide_viewport:
             continue
-        if obj.name.startswith("DotoProfile_"):
+        if _strip_sb_prefix(obj.name).startswith("DotoProfile_"):
             continue
         bmin, bmax = _world_bbox(obj)
         verts = len(obj.data.vertices) if obj.type == "MESH" and obj.data else 0
         faces = len(obj.data.polygons) if obj.type == "MESH" and obj.data else 0
+        shader_nodes, has_custom_shader = _collect_shader_info(obj)
         objs.append(
             {
                 "name": obj.name,
@@ -372,6 +512,17 @@ def _op_get_scene_state(_params):
                 "bbox_max": bmax,
                 "verts": verts,
                 "faces": faces,
+                "sculpt_ops": int(obj.get("doto_sculpt_ops", 0)),
+                "edit_ops": int(obj.get("doto_edit_ops", 0)),
+                "deform_ops": int(obj.get("doto_deform_ops", 0)),
+                "deformed_verts": int(obj.get("doto_deformed_verts", 0)),
+                "max_deform_disp": round(float(obj.get("doto_max_deform_disp", 0.0)), 6),
+                "topology_ops": int(obj.get("doto_topology_ops", 0)),
+                "base_template": bool(obj.get("doto_base_template", False)),
+                "is_hair": bool(obj.get("doto_is_hair", False)),
+                "garment_type": str(obj.get("doto_garment_type", "")),
+                "has_custom_shader": has_custom_shader,
+                "shader_nodes": shader_nodes,
                 "modifiers": [m.type for m in obj.modifiers],
                 "materials": [m.name for m in obj.data.materials if m] if hasattr(obj.data, "materials") and obj.data else [],
                 "group": str(obj.get("doto_group", "")),
@@ -384,7 +535,9 @@ def _op_get_scene_state(_params):
         "active_object": active.name if active else None,
         "object_count": len(objs),
         "objects": objs,
-        "anchors": _LAST_ANCHORS,
+        "anchors": copy.deepcopy(_LAST_ANCHORS),
+        "total_vertices": metrics["total_vertices"],
+        "total_triangles": metrics["total_triangles"],
         "technical_metrics": metrics,
     }
 
@@ -392,35 +545,218 @@ def _op_get_scene_state(_params):
 def _op_reset_scene(params):
     _ensure_object_mode()
     keep_lights_cam = params.get("keep_lights_cam", True)
+    scene = bpy.context.scene
     to_remove = [
-        o for o in list(bpy.data.objects)
+        o for o in _scene_objects()
         if not (keep_lights_cam and o.type in ("CAMERA", "LIGHT"))
     ]
     for obj in to_remove:
-        bpy.data.objects.remove(obj, do_unlink=True)
+        _unlink_and_remove_if_orphan(obj, scene)
+    orig_meshes = _SANDBOX_STATE.get("original_meshes", set()) if _is_sandbox_active() else set()
+    orig_curves = _SANDBOX_STATE.get("original_curves", set()) if _is_sandbox_active() else set()
     for mesh in list(bpy.data.meshes):
-        if mesh.users == 0:
+        if mesh.users == 0 and mesh.as_pointer() not in orig_meshes:
             bpy.data.meshes.remove(mesh)
     for curve in list(bpy.data.curves):
-        if curve.users == 0:
+        if curve.users == 0 and curve.as_pointer() not in orig_curves:
             bpy.data.curves.remove(curve)
-    if params.get("add_sun_light", True) and not any(o.type == "LIGHT" for o in bpy.data.objects):
+    if params.get("add_sun_light", True) and not any(o.type == "LIGHT" for o in scene.objects):
         _op_setup_studio_presentation({"style": "semi_realistic_pbr"})
     _CHECKPOINTS.clear()
     _LAST_ANCHORS.clear()
     _BODY_LANDMARKS.clear()
     _tag_redraw()
-    return {"reset": True, "remaining_objects": len(bpy.data.objects)}
+    return {"reset": True, "scene": scene.name, "remaining_objects": len(scene.objects)}
+
+
+def _op_enter_practice_sandbox(params):
+    """
+    Hermetic live IPC isolation:
+    - Snapshots exact pointers of ALL pre-existing user scenes (including any user scene that
+      happens to be named `Doto_Practice_Sandbox`), objects, materials, worlds, datablocks,
+      AND restores `_LAST_ANCHORS`, `_BODY_LANDMARKS`, and `_CHECKPOINTS` on exit.
+    - Never deletes any pre-existing scene; picks a unique fresh scene name if `scene_name` exists.
+    """
+    _ensure_object_mode()
+    base_name = str(params.get("scene_name", "Doto_Practice_Sandbox")).strip() or "Doto_Practice_Sandbox"
+
+    if not _SANDBOX_STATE["active"]:
+        cur_scene = bpy.context.scene
+        _SANDBOX_STATE["original_scene"] = cur_scene.name if cur_scene is not None else None
+        _SANDBOX_STATE["original_scenes"] = {s.as_pointer() for s in bpy.data.scenes}
+        _SANDBOX_STATE["original_objects"] = {o.as_pointer() for o in bpy.data.objects}
+        _SANDBOX_STATE["original_materials"] = {m.as_pointer() for m in bpy.data.materials}
+        _SANDBOX_STATE["original_worlds"] = {w.as_pointer() for w in bpy.data.worlds}
+        _SANDBOX_STATE["original_meshes"] = {m.as_pointer() for m in bpy.data.meshes}
+        _SANDBOX_STATE["original_curves"] = {c.as_pointer() for c in bpy.data.curves}
+        _SANDBOX_STATE["original_lights"] = {l.as_pointer() for l in bpy.data.lights}
+        _SANDBOX_STATE["original_armatures"] = {a.as_pointer() for a in bpy.data.armatures}
+        _SANDBOX_STATE["original_images"] = {i.as_pointer() for i in bpy.data.images}
+        _SANDBOX_STATE["saved_anchors"] = copy.deepcopy(_LAST_ANCHORS)
+        _SANDBOX_STATE["saved_landmarks"] = copy.deepcopy(_BODY_LANDMARKS)
+        _SANDBOX_STATE["saved_checkpoints"] = copy.deepcopy(_CHECKPOINTS)
+    else:
+        # Clean up ONLY our own previous ephemeral sandbox scene (never any original user scene!)
+        prev_ptr = _SANDBOX_STATE.get("sandbox_scene_ptr")
+        if prev_ptr is not None and prev_ptr not in _SANDBOX_STATE["original_scenes"]:
+            for sc in list(bpy.data.scenes):
+                if sc.as_pointer() == prev_ptr:
+                    for obj in list(sc.objects):
+                        if obj.as_pointer() not in _SANDBOX_STATE["original_objects"]:
+                            bpy.data.objects.remove(obj, do_unlink=True)
+                    if len(bpy.data.scenes) > 1:
+                        bpy.data.scenes.remove(sc)
+                    break
+
+    # Pick a brand-new scene name so we NEVER collide with or delete a pre-existing user scene!
+    target_name = base_name
+    suffix = 1
+    while target_name in bpy.data.scenes:
+        target_name = f"{base_name}_tmp_{suffix}"
+        suffix += 1
+
+    sandbox = bpy.data.scenes.new(target_name)
+    _SANDBOX_STATE["scene_name"] = sandbox.name
+    _SANDBOX_STATE["sandbox_scene_ptr"] = sandbox.as_pointer()
+    _SANDBOX_STATE["active"] = True
+
+    if bpy.context.window is not None:
+        bpy.context.window.scene = sandbox
+
+    _LAST_ANCHORS.clear()
+    _BODY_LANDMARKS.clear()
+    _CHECKPOINTS.clear()
+    if params.get("add_sun_light", True):
+        _op_setup_studio_presentation({"style": "semi_realistic_pbr"})
+    _tag_redraw()
+    return {
+        "sandbox_active": True,
+        "sandbox_scene": sandbox.name,
+        "preserved_user_scene": _SANDBOX_STATE["original_scene"],
+        "sandbox_objects": len(sandbox.objects),
+    }
+
+
+def _op_exit_practice_sandbox(_params):
+    """
+    Restores the user's original active scene AND pre-sandbox anchors/landmarks/checkpoints,
+    deleting ONLY the ephemeral sandbox scene and objects/materials/worlds created during practice.
+    Guarantees 0 deleted user scenes (even one pre-named `Doto_Practice_Sandbox`), 0 deleted user
+    objects/lights, 0 modified user materials, and 0 leaked practice head coordinates.
+    """
+    _ensure_object_mode()
+    orig_scene_name = _SANDBOX_STATE.get("original_scene")
+    sandbox_name = _SANDBOX_STATE.get("scene_name")
+    sandbox_ptr = _SANDBOX_STATE.get("sandbox_scene_ptr")
+    orig_scenes = _SANDBOX_STATE.get("original_scenes", set())
+    orig_objs = _SANDBOX_STATE.get("original_objects", set())
+    orig_mats = _SANDBOX_STATE.get("original_materials", set())
+    orig_worlds = _SANDBOX_STATE.get("original_worlds", set())
+    orig_meshes = _SANDBOX_STATE.get("original_meshes", set())
+    orig_curves = _SANDBOX_STATE.get("original_curves", set())
+    orig_lights = _SANDBOX_STATE.get("original_lights", set())
+    orig_armatures = _SANDBOX_STATE.get("original_armatures", set())
+    orig_images = _SANDBOX_STATE.get("original_images", set())
+    saved_anchors = _SANDBOX_STATE.get("saved_anchors", {})
+    saved_landmarks = _SANDBOX_STATE.get("saved_landmarks", {})
+    saved_checkpoints = _SANDBOX_STATE.get("saved_checkpoints", {})
+
+    restored = None
+    if orig_scene_name and orig_scene_name in bpy.data.scenes:
+        user_scene = bpy.data.scenes[orig_scene_name]
+        if bpy.context.window is not None:
+            bpy.context.window.scene = user_scene
+        restored = user_scene.name
+
+    sandbox = None
+    if sandbox_ptr is not None and sandbox_ptr not in orig_scenes:
+        for sc in list(bpy.data.scenes):
+            if sc.as_pointer() == sandbox_ptr:
+                sandbox = sc
+                break
+    elif sandbox_name:
+        cand = bpy.data.scenes.get(sandbox_name)
+        if cand is not None and cand.as_pointer() not in orig_scenes:
+            sandbox = cand
+
+    sandbox_obj_ptrs = set()
+    if sandbox is not None:
+        for o in list(sandbox.objects):
+            if o.as_pointer() not in orig_objs:
+                sandbox_obj_ptrs.add(o.as_pointer())
+
+    # 1. Remove ONLY sandbox-created objects (never any original user object!)
+    for obj in list(bpy.data.objects):
+        ptr = obj.as_pointer()
+        if ptr in orig_objs:
+            continue
+        if ptr in sandbox_obj_ptrs or obj.name.startswith(_SANDBOX_PREFIX):
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+    # 2. Remove ONLY the ephemeral sandbox scene we created (NEVER a pre-existing scene!)
+    if sandbox is not None and sandbox.as_pointer() not in orig_scenes and len(bpy.data.scenes) > 1:
+        bpy.data.scenes.remove(sandbox)
+
+    # 3. Remove ONLY sandbox-created materials, worlds, and orphan datablocks
+    for mat in list(bpy.data.materials):
+        if mat.as_pointer() not in orig_mats and (mat.name.startswith(_SANDBOX_PREFIX) or mat.users == 0):
+            bpy.data.materials.remove(mat, do_unlink=True)
+    for w in list(bpy.data.worlds):
+        if w.as_pointer() not in orig_worlds and (w.name.startswith(_SANDBOX_PREFIX) or w.users == 0):
+            bpy.data.worlds.remove(w, do_unlink=True)
+    for m in list(bpy.data.meshes):
+        if m.as_pointer() not in orig_meshes and m.users == 0:
+            bpy.data.meshes.remove(m)
+    for c in list(bpy.data.curves):
+        if c.as_pointer() not in orig_curves and c.users == 0:
+            bpy.data.curves.remove(c)
+    for l in list(bpy.data.lights):
+        if l.as_pointer() not in orig_lights and l.users == 0:
+            bpy.data.lights.remove(l)
+    for a in list(bpy.data.armatures):
+        if a.as_pointer() not in orig_armatures and a.users == 0:
+            bpy.data.armatures.remove(a)
+    for img in list(bpy.data.images):
+        if img.as_pointer() not in orig_images and img.users == 0:
+            bpy.data.images.remove(img)
+
+    # 4. Restore exact pre-sandbox anchors, body landmarks, and checkpoints (zero leaked head coords!)
+    _LAST_ANCHORS.clear()
+    _LAST_ANCHORS.update(copy.deepcopy(saved_anchors))
+    _BODY_LANDMARKS.clear()
+    _BODY_LANDMARKS.update(copy.deepcopy(saved_landmarks))
+    _CHECKPOINTS.clear()
+    _CHECKPOINTS.update(copy.deepcopy(saved_checkpoints))
+
+    _SANDBOX_STATE["active"] = False
+    _SANDBOX_STATE["scene_name"] = None
+    _SANDBOX_STATE["sandbox_scene_ptr"] = None
+    _SANDBOX_STATE["original_scene"] = None
+    _SANDBOX_STATE["original_scenes"] = set()
+    _SANDBOX_STATE["original_objects"] = set()
+    _SANDBOX_STATE["original_materials"] = set()
+    _SANDBOX_STATE["original_worlds"] = set()
+    _SANDBOX_STATE["original_meshes"] = set()
+    _SANDBOX_STATE["original_curves"] = set()
+    _SANDBOX_STATE["original_lights"] = set()
+    _SANDBOX_STATE["original_armatures"] = set()
+    _SANDBOX_STATE["original_images"] = set()
+    _SANDBOX_STATE["saved_anchors"] = {}
+    _SANDBOX_STATE["saved_landmarks"] = {}
+    _SANDBOX_STATE["saved_checkpoints"] = {}
+    _tag_redraw()
+    return {"sandbox_exited": True, "restored_scene": restored}
 
 
 def _op_delete_object(params):
     _ensure_object_mode()
     names = params.get("names") or ([params["name"]] if "name" in params else [])
     removed = []
+    scene = bpy.context.scene
     for name in names:
-        obj = bpy.data.objects.get(name)
-        if obj is not None:
-            bpy.data.objects.remove(obj, do_unlink=True)
+        obj = _find_scene_object_optional(str(name))
+        if obj is not None and not _is_protected_user_obj(obj):
+            _unlink_and_remove_if_orphan(obj, scene)
             removed.append(name)
     _tag_redraw()
     return {"deleted": removed}
@@ -428,7 +764,7 @@ def _op_delete_object(params):
 
 def _op_checkpoint_undo(params):
     label = str(params.get("label", "default"))
-    _CHECKPOINTS[label] = [o.name for o in bpy.data.objects]
+    _CHECKPOINTS[label] = [o.name for o in _scene_objects()]
     try:
         bpy.ops.ed.undo_push(message=f"Doto checkpoint {label}")
     except Exception:
@@ -448,10 +784,11 @@ def _op_restore_checkpoint(params):
         except Exception as exc:
             raise ValueError(f"Checkpoint '{label}' no encontrado y undo fallo: {exc}")
     removed = []
-    for obj in list(bpy.data.objects):
-        if obj.name not in keep:
+    scene = bpy.context.scene
+    for obj in _scene_objects():
+        if obj.name not in keep and not _is_protected_user_obj(obj):
             removed.append(obj.name)
-            bpy.data.objects.remove(obj, do_unlink=True)
+            _unlink_and_remove_if_orphan(obj, scene)
     _tag_redraw()
     return {"restored": label, "removed_objects": removed}
 
@@ -461,7 +798,7 @@ def _op_load_reference_image(params):
     filepath = os.path.abspath(str(params.get("filepath", "")))
     if not os.path.isfile(filepath):
         raise ValueError(f"Imagen de referencia no existe: {filepath}")
-    name = str(params.get("name", "ref_image"))
+    name = _sb_obj_name(str(params.get("name", "ref_image")))
     view = str(params.get("view", "front")).lower()
     loc = params.get("location", [2.2, 0.2, 1.0])
     size = float(params.get("size", 2.0))
@@ -494,17 +831,20 @@ def _op_setup_studio_presentation(params):
     style = str(params.get("style", "semi_realistic_pbr")).lower().strip()
     is_pbr = "real" in style or "pbr" in style
 
-    for obj in list(bpy.data.objects):
+    # Remove lights ONLY inside the current active scene (NEVER delete user lights in other scenes!)
+    scene = bpy.context.scene
+    for obj in _scene_objects():
         if obj.type == "LIGHT":
-            bpy.data.objects.remove(obj, do_unlink=True)
+            _unlink_and_remove_if_orphan(obj, scene)
 
     def add_area_light(name, energy, color, loc, target, size):
-        ldata = bpy.data.lights.new(name=name, type="AREA")
+        real_name = _sb_obj_name(name)
+        ldata = bpy.data.lights.new(name=real_name, type="AREA")
         ldata.energy = energy
         ldata.color = color
         ldata.shape = "DISK"
         ldata.size = size
-        lobj = bpy.data.objects.new(name=name, object_data=ldata)
+        lobj = bpy.data.objects.new(name=real_name, object_data=ldata)
         lobj.location = Vector(loc)
         direction = Vector(target) - Vector(loc)
         lobj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
@@ -539,9 +879,11 @@ def _op_setup_studio_presentation(params):
         size=1.20,
     )
 
-    # Clean neutral dark studio world background
+    # Clean neutral dark studio world background (prefixed in sandbox so user world is never altered)
     scene = bpy.context.scene
-    if scene.world is None:
+    if _is_sandbox_active():
+        scene.world = bpy.data.worlds.new(_sb_obj_name("StudioWorld"))
+    elif scene.world is None:
         scene.world = bpy.data.worlds.new("DotoStudioWorld")
     world = scene.world
     if hasattr(world, "use_nodes"):
@@ -810,6 +1152,10 @@ def _build_sculpted_anatomical_head(lm, style, gender, chin_sharp, jaw_width, ey
         v.co = Vector((x, y, hc_z + z))
 
     head_obj = _create_mesh_object("body_head", bm, group="skin", subsurf_levels=1)
+    head_obj["doto_sculpt_ops"] = 4
+    head_obj["doto_base_template"] = True
+    head_obj["doto_deform_ops"] = 0
+    head_obj["doto_topology_ops"] = 0
     vg_head = head_obj.vertex_groups.new(name="head")
     vg_head.add([v.index for v in head_obj.data.vertices], 1.0, "REPLACE")
 
@@ -962,10 +1308,11 @@ def _op_load_or_build_anatomical_base(params):
     expression = str(params.get("expression", "calm")).lower().strip()
     skip_default_ears = bool(params.get("skip_default_ears", False))
 
-    # Clear prior base body objects cleanly
-    for obj in list(bpy.data.objects):
-        if obj.name.startswith(("body_", "face_")):
-            bpy.data.objects.remove(obj, do_unlink=True)
+    # Clear prior base body objects ONLY inside the current active scene (never user scenes!)
+    scene = bpy.context.scene
+    for obj in _scene_objects():
+        if _strip_sb_prefix(obj.name).startswith(("body_", "face_")):
+            _unlink_and_remove_if_orphan(obj, scene)
 
     # Compute anatomical vertical landmarks (ground Z=0.0 -> scalp top Z=total_height)
     head_h = total_height / head_ratio
@@ -1146,6 +1493,10 @@ def _op_load_or_build_anatomical_base(params):
     bm_g.free()
     _set_smooth(body_obj, True)
 
+    body_obj["doto_sculpt_ops"] = 3
+    body_obj["doto_base_template"] = True
+    body_obj["doto_deform_ops"] = 0
+    body_obj["doto_topology_ops"] = 0
     vgs = _assign_anatomical_vertex_groups(body_obj, lm)
     created.append(body_obj.name)
 
@@ -1153,6 +1504,12 @@ def _op_load_or_build_anatomical_base(params):
     head_parts = _build_sculpted_anatomical_head(
         lm, style, gender, chin_sharp, jaw_width, eye_color, expression, skip_default_ears
     )
+    for hp_name in head_parts:
+        hp_obj = _find_scene_object_optional(hp_name)
+        if hp_obj is not None:
+            hp_obj["doto_base_template"] = True
+            hp_obj["doto_deform_ops"] = 0
+            hp_obj["doto_topology_ops"] = 0
     created.extend(head_parts)
 
     anchors = _build_anchors_dict(lm)
@@ -1322,12 +1679,47 @@ def _op_create_fitted_garment(params):
     anchored flush to the real anatomical body without trapping arms or clipping skin.
     """
     _ensure_object_mode()
-    body_obj = bpy.data.objects.get("body_mesh")
+    body_obj = _find_scene_object_optional("body_mesh")
     if body_obj is None:
         raise ValueError("create_fitted_garment requiere 'body_mesh' (ejecuta load_or_build_anatomical_base primero).")
 
     lm = _BODY_LANDMARKS
-    gtype = str(params.get("garment_type", "fitted_top")).lower().strip()
+    garment_aliases = {
+        "skirt": "pleated_skirt",
+        "falda": "pleated_skirt",
+        "camiseta": "fitted_top",
+        "pantalon": "pants",
+        "capa": "cape_mantle",
+        "armadura": "armor",
+    }
+    supported_garments = {
+        "crop_top",
+        "fitted_top",
+        "shirt",
+        "jacket",
+        "armor",
+        "pleated_skirt",
+        "miniskirt",
+        "pants",
+        "shorts",
+        "leggings",
+        "gloves",
+        "boots",
+        "cape_mantle",
+        "suspenders_straps",
+        "belt_collar",
+    }
+    raw_gtype = params.get("garment_type")
+    if raw_gtype is None or not str(raw_gtype).strip():
+        raise ValueError(
+            "create_fitted_garment requiere 'garment_type' explicito (contrato JSON: garment_type, vertex_groups, length_rel); prohibido caer silenciosamente en camiseta."
+        )
+    gtype = str(raw_gtype).lower().strip()
+    gtype = garment_aliases.get(gtype, gtype)
+    if gtype not in supported_garments:
+        raise ValueError(
+            f"garment_type desconocido '{gtype}'. Soportados: {sorted(supported_garments)}"
+        )
     name = str(params.get("name", f"garment_{gtype}")).strip() or f"garment_{gtype}"
     offset = _clamp(params.get("offset", 0.008), 0.003, 0.030)
     thickness = _clamp(params.get("thickness", 0.009), 0.003, 0.025)
@@ -1579,6 +1971,7 @@ def _op_create_fitted_garment(params):
 
     if color_override:
         obj["doto_color_override"] = str(color_override)
+    obj["doto_garment_type"] = gtype
 
     _tag_redraw()
     bmin, bmax = _world_bbox(obj)
@@ -1597,8 +1990,9 @@ def _op_create_fitted_garment(params):
 # ============================================================================
 
 def _create_anchored_hair_curve(name, points, bevel_depth, ribbon_flat=0.42, mirror_x=False, group="hair"):
-    _remove_if_exists(name)
-    cdata = bpy.data.curves.new(name, type="CURVE")
+    real_name = _sb_obj_name(name)
+    _remove_if_exists(real_name)
+    cdata = bpy.data.curves.new(real_name, type="CURVE")
     cdata.dimensions = "3D"
     cdata.resolution_u = 10
     cdata.use_fill_caps = True
@@ -1619,14 +2013,15 @@ def _create_anchored_hair_curve(name, points, bevel_depth, ribbon_flat=0.42, mir
         bp.handle_left_type = "AUTO"
         bp.handle_right_type = "AUTO"
 
-    obj = bpy.data.objects.new(name, cdata)
+    obj = bpy.data.objects.new(real_name, cdata)
     bpy.context.scene.collection.objects.link(obj)
     obj["doto_group"] = group
+    obj["doto_is_hair"] = True
     if mirror_x:
         mod = obj.modifiers.new(name="MirrorX", type="MIRROR")
         mod.use_axis = (True, False, False)
         mod.use_clip = False
-        head_ref = bpy.data.objects.get("body_head")
+        head_ref = _find_scene_object_optional("body_head")
         if head_ref is not None:
             mod.mirror_object = head_ref
     return obj
@@ -1641,16 +2036,18 @@ def _op_create_layered_hair(params):
     """
     _ensure_object_mode()
     anchors = _get_anchors_or_fallback()
-    head_obj = bpy.data.objects.get("body_head")
+    head_obj = _find_scene_object_optional("body_head")
     hc = Vector(anchors["head_center"])
     hr = float(anchors["head_radius"])
     hrx = float(anchors.get("head_rx", hr * 0.80))
     hry = float(anchors.get("head_ry", hr * 0.90))
 
-    # Remove old hair cleanly on rebuild/refine
-    for obj in list(bpy.data.objects):
-        if obj.name.startswith("hair_") or obj.name.startswith("DotoProfile_hair_"):
-            bpy.data.objects.remove(obj, do_unlink=True)
+    # Remove old hair ONLY inside the active scene (never user scenes!)
+    scene = bpy.context.scene
+    for obj in _scene_objects():
+        base_n = _strip_sb_prefix(obj.name)
+        if base_n.startswith("hair_") or base_n.startswith("DotoProfile_hair_"):
+            _unlink_and_remove_if_orphan(obj, scene)
 
     main_style = str(params.get("main_style", "long_layered_split")).lower().strip()
     bangs_style = str(params.get("bangs_style", "center_part")).lower().strip()
@@ -1934,7 +2331,7 @@ def _set_principled_input(bsdf, names, value):
 
 
 def _create_pbr_material(name, base_hex, kind):
-    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
+    mat = _get_or_create_material(name)
     if hasattr(mat, "use_nodes"):
         mat.use_nodes = True
     nt = mat.node_tree
@@ -2107,38 +2504,39 @@ def _op_apply_style_materials(params):
         for grp, base_hex in colors.items():
             sh_hex = _derive_toon_shadow_hex(base_hex, darken=0.66)
             mname = f"DotoToon_{grp}"
-            _op_create_toon_material({
+            toon_res = _op_create_toon_material({
                 "name": mname,
                 "base_color": base_hex,
                 "shadow_color": sh_hex,
                 "shadow_threshold": 0.46 if grp == "skin" else 0.54,
             })
-            group_mats[grp] = bpy.data.materials[mname]
+            group_mats[grp] = bpy.data.materials[toon_res["name"]]
         group_mats["eye_white"] = _build_flat_emission_mat("DotoFace_White", "#FFFFFF")
         group_mats["eye_dark"] = _build_flat_emission_mat("DotoFace_Dark", "#181420")
         group_mats["mouth_line"] = _build_flat_emission_mat("DotoFace_Mouth", colors["lips"])
 
     assigned = []
     outlined = []
-    for obj in list(bpy.data.objects):
+    # Apply materials STRICTLY to active-scene non-protected objects (NEVER mutate user's Cube/scene!)
+    for obj in _scene_objects():
         if obj.type not in ("MESH", "CURVE") or obj.hide_viewport:
             continue
-        if obj.name.startswith("DotoProfile_"):
+        if _strip_sb_prefix(obj.name).startswith("DotoProfile_"):
             continue
         grp = _infer_semantic_group(obj)
         override_hex = obj.get("doto_color_override")
         if override_hex:
             if is_pbr:
-                mat = _create_pbr_material(f"DotoPBR_custom_{obj.name}", str(override_hex), grp)
+                mat = _create_pbr_material(f"DotoPBR_custom_{_strip_sb_prefix(obj.name)}", str(override_hex), grp)
             else:
-                oname = f"DotoToon_custom_{obj.name}"
-                _op_create_toon_material({
+                oname = f"DotoToon_custom_{_strip_sb_prefix(obj.name)}"
+                toon_custom = _op_create_toon_material({
                     "name": oname,
                     "base_color": str(override_hex),
                     "shadow_color": _derive_toon_shadow_hex(str(override_hex)),
                     "shadow_threshold": 0.48,
                 })
-                mat = bpy.data.materials[oname]
+                mat = bpy.data.materials[toon_custom["name"]]
         else:
             mat = group_mats.get(grp, group_mats["outfit_primary"])
 
@@ -2148,7 +2546,7 @@ def _op_apply_style_materials(params):
             obj.data.materials[0] = mat
 
         # Assign sculpted lip slot (slot 1) on body_head cleanly!
-        if obj.name == "body_head":
+        if _strip_sb_prefix(obj.name) == "body_head":
             lip_mat = group_mats["lips"]
             if len(obj.data.materials) < 2:
                 obj.data.materials.append(lip_mat)
@@ -2253,7 +2651,7 @@ def _op_add_anime_face_features(params):
     """Updates iris color/expression on the sculpted v3.2 3D eyeballs cleanly."""
     eye_color = str(params.get("eye_color", "#4F8A78"))
     for suf in ("L", "R"):
-        ir = bpy.data.objects.get(f"face_iris_{suf}")
+        ir = _find_scene_object_optional(f"face_iris_{suf}")
         if ir is not None:
             ir["doto_color_override"] = eye_color
     _tag_redraw()
@@ -2451,7 +2849,7 @@ def _op_attach_part_to_anchor(params):
         mod = obj.modifiers.new(name="MirrorX", type="MIRROR")
         mod.use_axis = (True, False, False)
         mod.use_clip = False
-        head_ref = bpy.data.objects.get("body_head") or bpy.data.objects.get("body_mesh")
+        head_ref = _find_scene_object_optional("body_head") or _find_scene_object_optional("body_mesh")
         if head_ref is not None:
             mod.mirror_object = head_ref
 
@@ -2468,7 +2866,7 @@ def _op_attach_part_to_anchor(params):
 
 
 def _build_flat_emission_mat(name, color_hex):
-    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
+    mat = _get_or_create_material(name)
     if hasattr(mat, "use_nodes"):
         mat.use_nodes = True
     rgba = _hex_to_rgba(color_hex)
@@ -2485,7 +2883,7 @@ def _build_flat_emission_mat(name, color_hex):
 
 def _op_create_mesh_part(params):
     _ensure_object_mode()
-    name = str(params.get("name", "mesh_part"))
+    name = _sb_obj_name(str(params.get("name", "mesh_part")))
     prim = str(params.get("primitive", "uv_sphere")).lower()
     loc = params.get("location", [0.0, 0.0, 0.0])
     rot_deg = params.get("rotation_deg", [0.0, 0.0, 0.0])
@@ -2597,7 +2995,18 @@ def _op_edit_mesh_region(params):
 
     if not weighted:
         bm.free()
-        return {"name": obj.name, "affected_verts": 0}
+        return {
+            "name": obj.name,
+            "operation": op,
+            "affected_verts": 0,
+            "moved_verts": 0,
+            "max_displacement": 0.0,
+            "effective_delta": False,
+        }
+
+    before_verts = len(bm.verts)
+    before_faces = len(bm.faces)
+    orig_coords = {v.index: v.co.copy() for v, _, _ in weighted}
 
     pivot = Vector((0.0, 0.0, 0.0))
     w_sum = sum(w for _, w, _ in weighted) or 1.0
@@ -2647,13 +3056,48 @@ def _op_edit_mesh_region(params):
             if sel_edges:
                 bmesh.ops.subdivide_edges(bm, edges=sel_edges, cuts=max(1, int(params.get("cuts", 1))))
 
-    bm.normal_update()
-    bm.to_mesh(obj.data)
+    # Measure ACTUAL geometric movement — a no-op transform like translate [0, 0, 0] or scale [1, 1, 1]
+    # that moves 0 vertices MUST NOT increment deform_ops / edit_ops / sculpt_ops!
+    bm.verts.ensure_lookup_table()
+    moved_verts = 0
+    max_displacement = 0.0
+    for v, _, _ in weighted:
+        if v.is_valid and v.index in orig_coords:
+            disp = (v.co - orig_coords[v.index]).length
+            if disp > 1e-6:
+                moved_verts += 1
+                if disp > max_displacement:
+                    max_displacement = disp
+    topo_changed = (len(bm.verts) != before_verts) or (len(bm.faces) != before_faces)
+    effective_delta = (moved_verts > 0) or topo_changed
+
+    if effective_delta:
+        bm.normal_update()
+        bm.to_mesh(obj.data)
+        obj["doto_edit_ops"] = int(obj.get("doto_edit_ops", 0)) + 1
+        if moved_verts > 0:
+            obj["doto_deform_ops"] = int(obj.get("doto_deform_ops", 0)) + 1
+            obj["doto_deformed_verts"] = int(obj.get("doto_deformed_verts", 0)) + moved_verts
+            obj["doto_max_deform_disp"] = max(
+                float(obj.get("doto_max_deform_disp", 0.0)),
+                round(max_displacement, 6),
+            )
+        if op in ("loop_cut", "extrude", "inset") and topo_changed:
+            obj["doto_topology_ops"] = int(obj.get("doto_topology_ops", 0)) + 1
+        _set_smooth(obj, True)
     bm.free()
-    _set_smooth(obj, True)
     _tag_redraw()
     bmin, bmax = _world_bbox(obj)
-    return {"name": obj.name, "operation": op, "affected_verts": len(weighted), "bbox_min": bmin, "bbox_max": bmax}
+    return {
+        "name": obj.name,
+        "operation": op,
+        "affected_verts": len(weighted),
+        "moved_verts": moved_verts,
+        "max_displacement": round(max_displacement, 6),
+        "effective_delta": effective_delta,
+        "bbox_min": bmin,
+        "bbox_max": bmax,
+    }
 
 
 def _op_extrude_region(params):
@@ -2673,7 +3117,12 @@ def _op_sculpt_deform(params):
         p["operation"] = "flatten"
     else:
         p["operation"] = "scale"
-    return _op_edit_mesh_region(p)
+    res = _op_edit_mesh_region(p)
+    if res.get("effective_delta", False):
+        obj = _find_scene_object_optional(str(p.get("name", "")))
+        if obj is not None:
+            obj["doto_sculpt_ops"] = int(obj.get("doto_sculpt_ops", 0)) + 1
+    return res
 
 
 def _op_add_modifier(params):
@@ -2692,7 +3141,7 @@ def _op_add_modifier(params):
         mod.use_axis[2] = bool(params.get("axis_z", False))
         mod.use_clip = bool(params.get("use_clip", True))
         if "mirror_object" in params and params["mirror_object"]:
-            mod.mirror_object = bpy.data.objects.get(str(params["mirror_object"]))
+            mod.mirror_object = _find_scene_object_optional(str(params["mirror_object"]))
     elif mtype == "SOLIDIFY":
         mod.thickness = float(params.get("thickness", 0.02))
         mod.offset = float(params.get("offset", -1.0))
@@ -2705,7 +3154,9 @@ def _op_add_modifier(params):
         mod.mode = "VOXEL"
         mod.voxel_size = float(params.get("voxel_size", 0.04))
     elif mtype == "SHRINKWRAP" and params.get("target"):
-        mod.target = bpy.data.objects.get(str(params["target"]))
+        mod.target = _find_scene_object_optional(str(params["target"]))
+    if (mtype == "SUBSURF" and (mod.levels > 0 or mod.render_levels > 0)) or mtype == "REMESH":
+        obj["doto_topology_ops"] = int(obj.get("doto_topology_ops", 0)) + 1
     _tag_redraw()
     return {"name": obj.name, "modifier": mod.name, "type": mod.type}
 
@@ -2714,10 +3165,25 @@ def _op_apply_modifier(params):
     _ensure_object_mode()
     obj = _get_object(str(params["name"]))
     mname = str(params["modifier_name"])
+    mod = obj.modifiers.get(mname)
+    mtype = mod.type if mod is not None else ""
+    before_v = len(obj.data.vertices) if obj.type == "MESH" and obj.data else 0
+    before_f = len(obj.data.polygons) if obj.type == "MESH" and obj.data else 0
     _select_only(obj)
     bpy.ops.object.modifier_apply(modifier=mname)
+    after_v = len(obj.data.vertices) if obj.type == "MESH" and obj.data else 0
+    after_f = len(obj.data.polygons) if obj.type == "MESH" and obj.data else 0
+    if mtype in ("SUBSURF", "REMESH") and (after_v != before_v or after_f != before_f):
+        obj["doto_topology_ops"] = int(obj.get("doto_topology_ops", 0)) + 1
     _tag_redraw()
-    return {"name": obj.name, "applied": mname}
+    return {
+        "name": obj.name,
+        "applied": mname,
+        "verts_before": before_v,
+        "verts_after": after_v,
+        "faces_before": before_f,
+        "faces_after": after_f,
+    }
 
 
 def _op_shade_smooth(params):
@@ -2728,10 +3194,8 @@ def _op_shade_smooth(params):
 
 
 def _get_or_create_ribbon_profile(name, flatness):
-    prof_name = f"DotoProfile_{name}"
-    existing = bpy.data.objects.get(prof_name)
-    if existing is not None:
-        bpy.data.objects.remove(existing, do_unlink=True)
+    prof_name = _sb_obj_name(f"DotoProfile_{name}")
+    _remove_if_exists(prof_name)
     cdata = bpy.data.curves.new(prof_name, type="CURVE")
     cdata.dimensions = "2D"
     spline = cdata.splines.new("NURBS")
@@ -2752,7 +3216,7 @@ def _get_or_create_ribbon_profile(name, flatness):
 
 def _op_create_hair_strand(params):
     _ensure_object_mode()
-    name = str(params.get("name", "hair_strand"))
+    name = _sb_obj_name(str(params.get("name", "hair_strand")))
     points = params.get("points", [])
     if len(points) < 2:
         raise ValueError("create_hair_strand requiere al menos 2 puntos [x,y,z,radius,tilt_deg].")
@@ -2770,7 +3234,7 @@ def _op_create_hair_strand(params):
     cdata.bevel_resolution = bevel_res
 
     if ribbon_flat < 0.95:
-        prof = _get_or_create_ribbon_profile(name, ribbon_flat)
+        prof = _get_or_create_ribbon_profile(_strip_sb_prefix(name), ribbon_flat)
         prof.scale = (bevel_depth, bevel_depth, bevel_depth)
         cdata.bevel_mode = "OBJECT"
         cdata.bevel_object = prof
@@ -2796,6 +3260,7 @@ def _op_create_hair_strand(params):
     obj = bpy.data.objects.new(name, cdata)
     bpy.context.scene.collection.objects.link(obj)
     obj["doto_group"] = "hair"
+    obj["doto_is_hair"] = True
     if mirror_x:
         mod = obj.modifiers.new(name="MirrorX", type="MIRROR")
         mod.use_axis = (True, False, False)
@@ -2811,7 +3276,7 @@ def _op_create_toon_material(params):
     shadow_hex = str(params.get("shadow_color", _derive_toon_shadow_hex(base_hex)))
     shadow_pos = max(0.05, min(0.95, float(params.get("shadow_threshold", 0.48))))
 
-    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
+    mat = _get_or_create_material(name)
     if hasattr(mat, "use_nodes"):
         mat.use_nodes = True
     nt = mat.node_tree
@@ -2850,7 +3315,15 @@ def _op_create_toon_material(params):
 def _op_assign_material(params):
     obj = _get_object(str(params["name"]))
     mat_name = str(params["material"])
-    mat = bpy.data.materials.get(mat_name)
+    mat = None
+    if _is_sandbox_active():
+        cand = bpy.data.materials.get(_sb_mat_name(mat_name))
+        if cand is not None and cand.as_pointer() not in _SANDBOX_STATE["original_materials"]:
+            mat = cand
+    if mat is None:
+        cand = bpy.data.materials.get(mat_name)
+        if cand is not None and (not _is_sandbox_active() or cand.as_pointer() not in _SANDBOX_STATE["original_materials"]):
+            mat = cand
     if mat is None:
         raise ValueError(f"Material '{mat_name}' no existe.")
     if len(obj.data.materials) == 0:
@@ -2875,7 +3348,7 @@ def _op_add_inverted_hull_outline(params):
     thickness = max(0.002, float(params.get("thickness", 0.0045)))
     color_hex = str(params.get("color", "#14101A"))
 
-    omat = bpy.data.materials.get("DotoToonOutline") or bpy.data.materials.new("DotoToonOutline")
+    omat = _get_or_create_material("DotoToonOutline")
     if hasattr(omat, "use_nodes"):
         omat.use_nodes = True
     omat.use_backface_culling = True
@@ -2890,7 +3363,7 @@ def _op_add_inverted_hull_outline(params):
     nt.links.new(em.outputs["Emission"], out_n.inputs["Surface"])
 
     if len(obj.data.materials) == 0:
-        default_mat = bpy.data.materials.get("DotoBaseDefault") or bpy.data.materials.new("DotoBaseDefault")
+        default_mat = _get_or_create_material("DotoBaseDefault")
         obj.data.materials.append(default_mat)
     if omat.name not in [m.name for m in obj.data.materials if m]:
         obj.data.materials.append(omat)
@@ -2907,7 +3380,7 @@ def _op_add_inverted_hull_outline(params):
 
 def _op_create_armature_and_parent(params):
     _ensure_object_mode()
-    arm_name = str(params.get("name", "DotoArmature"))
+    arm_name = _sb_obj_name(str(params.get("name", "DotoArmature")))
     bones = params.get("bones", [[[0, 0, 0], [0, 0, 0.8]], [[0, 0, 0.8], [0, 0, 1.5]]])
     _remove_if_exists(arm_name)
     adata = bpy.data.armatures.new(arm_name)
@@ -2926,11 +3399,12 @@ def _op_create_armature_and_parent(params):
         prev = eb
     bpy.ops.object.mode_set(mode="OBJECT")
     mesh_name = params.get("mesh_name")
-    if mesh_name and mesh_name in bpy.data.objects:
-        mobj = bpy.data.objects[mesh_name]
-        mod = mobj.modifiers.get("Armature") or mobj.modifiers.new(name="Armature", type="ARMATURE")
-        mod.object = aobj
-        mobj.parent = aobj
+    if mesh_name:
+        mobj = _find_scene_object_optional(str(mesh_name))
+        if mobj is not None:
+            mod = mobj.modifiers.get("Armature") or mobj.modifiers.new(name="Armature", type="ARMATURE")
+            mod.object = aobj
+            mobj.parent = aobj
     _tag_redraw()
     return {"name": aobj.name, "bones": len(bones)}
 
@@ -2942,12 +3416,13 @@ def _op_set_viewport_camera(params):
     shading = str(params.get("shading", "MATERIAL")).upper()
     hide_overlays = bool(params.get("hide_overlays", False))
 
-    if target_name and target_name in bpy.data.objects:
-        objs = [bpy.data.objects[target_name]]
+    if target_name:
+        tobj = _find_scene_object_optional(str(target_name))
+        objs = [tobj] if tobj is not None else []
     else:
         objs = [
-            o for o in bpy.data.objects
-            if o.type in ("MESH", "CURVE", "ARMATURE") and not o.hide_viewport and not o.name.startswith("DotoProfile_")
+            o for o in _scene_objects()
+            if o.type in ("MESH", "CURVE", "ARMATURE") and not o.hide_viewport and not _strip_sb_prefix(o.name).startswith("DotoProfile_")
         ]
 
     if objs:
@@ -2962,7 +3437,7 @@ def _op_set_viewport_camera(params):
         center = (gmin + gmax) * 0.5
         radius = max((gmax - gmin).length * 0.5, 0.35)
         if view == "head_closeup":
-            head_obj = bpy.data.objects.get("body_head")
+            head_obj = _find_scene_object_optional("body_head")
             if head_obj is not None:
                 hmin, hmax = _world_bbox(head_obj)
                 center = Vector(((hmin[0] + hmax[0]) * 0.5, (hmin[1] + hmax[1]) * 0.5, (hmin[2] + hmax[2]) * 0.5))
@@ -3060,6 +3535,8 @@ _HANDLERS = {
     "ping": _op_ping,
     "get_scene_state": _op_get_scene_state,
     "reset_scene": _op_reset_scene,
+    "enter_practice_sandbox": _op_enter_practice_sandbox,
+    "exit_practice_sandbox": _op_exit_practice_sandbox,
     "delete_object": _op_delete_object,
     "checkpoint_undo": _op_checkpoint_undo,
     "restore_checkpoint": _op_restore_checkpoint,
@@ -3169,8 +3646,68 @@ def _server_loop():
             break
 
 
+def _run_headless_batch_if_requested():
+    batch_path = os.environ.get("DOTO_HEADLESS_BATCH_JSON", "").strip()
+    if not batch_path:
+        return False
+    with open(batch_path, "r", encoding="utf-8") as fh:
+        spec = json.load(fh)
+    out_path = str(spec.get("output_json", "")).strip()
+    commands = spec.get("commands") or []
+
+    before_state = _op_get_scene_state({})
+    actions_executed = 0
+    errors = []
+    after_state = before_state
+    entered_sandbox = False
+    try:
+        for item in commands:
+            method = str(item.get("method", ""))
+            params = item.get("params") or {}
+            handler = _HANDLERS.get(method)
+            if handler is None:
+                errors.append(f"Metodo desconocido: {method}")
+                continue
+            try:
+                if method == "enter_practice_sandbox":
+                    entered_sandbox = True
+                elif method == "exit_practice_sandbox":
+                    entered_sandbox = False
+                handler(params)
+                actions_executed += 1
+            except Exception as exc:
+                errors.append(f"{method}: {type(exc).__name__}: {exc}")
+        after_state = _op_get_scene_state({})
+    finally:
+        if entered_sandbox and _is_sandbox_active():
+            try:
+                _op_exit_practice_sandbox({})
+            except Exception:
+                pass
+    payload = {
+        "ok": actions_executed > 0 and len(errors) == 0,
+        "actions_executed": actions_executed,
+        "errors": errors,
+        "before_state": before_state,
+        "after_state": after_state,
+    }
+    if out_path:
+        parent = os.path.dirname(out_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = out_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as out_f:
+            json.dump(payload, out_f)
+        if os.path.exists(out_path):
+            os.remove(out_path)
+        os.replace(tmp, out_path)
+    return True
+
+
 def start_bridge():
     global _SERVER_STARTED
+    if _run_headless_batch_if_requested():
+        return
     if _SERVER_STARTED:
         return
     _SERVER_STARTED = True

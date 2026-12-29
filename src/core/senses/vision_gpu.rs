@@ -106,6 +106,73 @@ impl VisionGpuEngine {
         self.ocr_det_session.is_some() && self.ocr_rec_session.is_some()
     }
 
+    /// Runs real ONNX `en_PP-OCRv3` CTC text recognition on a single horizontal HUD crop
+    /// (height resized to 48px, BGR normalized `[-1, 1]`, using the exact 97-class RapidOCR en dict).
+    /// Returns `None` if `ocr_rec_session` is unavailable or confidence is empty.
+    pub fn recognize_text_strip(&mut self, crop: &RgbImage) -> Option<String> {
+        let session = self.ocr_rec_session.as_mut()?;
+        if crop.width() < 8 || crop.height() < 6 {
+            return None;
+        }
+        // Standard RapidOCR `en_PP-OCRv3_rec_infer.onnx` dictionary (index 0 = CTC blank, 1..=96 = chars)
+        const EN_OCR_DICT: &[u8] =
+            b"0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~!\"#$%&'()*+,-./ ";
+
+        let target_h = 48u32;
+        let scaled_w = ((crop.width() as f32 * (target_h as f32 / crop.height() as f32)).round()
+            as u32)
+            .clamp(48, 320);
+        let resized = DynamicImage::ImageRgb8(crop.clone())
+            .resize_exact(scaled_w, target_h, FilterType::Triangle)
+            .to_rgb8();
+
+        let mut input = Array4::<f32>::zeros((1, 3, target_h as usize, scaled_w as usize));
+        for (x, y, px) in resized.enumerate_pixels() {
+            // PaddleOCR expects BGR channel order normalized `(v / 255.0 - 0.5) / 0.5`
+            input[[0, 0, y as usize, x as usize]] = (px[2] as f32 / 255.0 - 0.5) / 0.5;
+            input[[0, 1, y as usize, x as usize]] = (px[1] as f32 / 255.0 - 0.5) / 0.5;
+            input[[0, 2, y as usize, x as usize]] = (px[0] as f32 / 255.0 - 0.5) / 0.5;
+        }
+
+        let tensor = TensorRef::from_array_view(&input).ok()?;
+        let outputs = session.run(ort::inputs![tensor]).ok()?;
+        let (shape, data) = outputs[0].try_extract_tensor::<f32>().ok()?;
+        if shape.len() != 3 || shape[1] <= 0 || shape[2] <= 1 {
+            return None;
+        }
+        let steps = shape[1] as usize;
+        let num_classes = shape[2] as usize;
+        if data.len() < steps * num_classes {
+            return None;
+        }
+
+        let mut decoded = String::new();
+        let mut prev_idx = 0usize;
+        for t in 0..steps {
+            let row = &data[t * num_classes..(t + 1) * num_classes];
+            let mut best_idx = 0usize;
+            let mut best_val = f32::NEG_INFINITY;
+            for (c, &v) in row.iter().enumerate() {
+                if v > best_val {
+                    best_val = v;
+                    best_idx = c;
+                }
+            }
+            if best_idx != 0 && best_idx != prev_idx && best_val >= 0.35 {
+                if let Some(&byte) = EN_OCR_DICT.get(best_idx - 1) {
+                    decoded.push(byte as char);
+                }
+            }
+            prev_idx = best_idx;
+        }
+        let cleaned = decoded.trim().to_string();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    }
+
     pub fn reset_stream_state(&mut self) {
         self.last_embedding = None;
         self.last_frame = None;
